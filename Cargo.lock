@@ -2997,6 +2997,7 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "http",
+ "log",
  "openssl",
  "rustix",
  "socket2",
