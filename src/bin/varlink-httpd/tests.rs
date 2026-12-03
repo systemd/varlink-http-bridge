@@ -2739,6 +2739,14 @@ mod sshauth_tests {
         builder.build().unwrap()
     }
 
+    /// Returns the SHA-256 fingerprint of the public key next to `key_path`.
+    fn fingerprint_of(key_path: &std::path::Path) -> ssh_key::Fingerprint {
+        let pubkey = std::fs::read_to_string(key_path.with_extension("pub")).unwrap();
+        ssh_key::PublicKey::from_openssh(&pubkey)
+            .unwrap()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+    }
+
     fn make_auth_test_router(authenticators: Vec<Box<dyn Authenticator>>) -> Router {
         let tmpdir = tempfile::tempdir().unwrap();
         // Keep tmpdir so it lives for the test duration (but gets cleaned up eventually)
@@ -2883,13 +2891,100 @@ mod sshauth_tests {
             Some(nonce),
             Some(&cb),
         );
-        assert!(result.is_err());
+        let err = format!("{:#}", result.unwrap_err());
+        let fp_b = fingerprint_of(&key_path_b);
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("token verification failed")
+            err.contains(&format!("unknown key fingerprint {fp_b}")),
+            "{err}"
         );
+        assert!(
+            !err.contains("token verification failed"),
+            "rejected only after a signature check: {err}"
+        );
+    }
+
+    /// Checks that the fingerprint only selects the key: a token naming the
+    /// authorized key but signed by another one fails the signature check.
+    #[tokio::test]
+    async fn test_ssh_auth_rejects_a_token_naming_another_key() {
+        let (auth, key_path_a) = make_test_ssh_auth();
+        let tmpdir_b = tempfile::tempdir().unwrap();
+        let (_, key_path_b) = generate_ed25519_keypair(tmpdir_b.path());
+        let sha256_of = |key_path: &std::path::Path| fingerprint_of(key_path).sha256().unwrap();
+
+        let nonce = "test-nonce-forged-fp123456";
+        let cb = TlsChannelBinding::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        let signer = make_test_token_signer(&key_path_b);
+        let mut tb = signer.sign_for();
+        tb.action("method", "GET")
+            .action("path", "/services")
+            .action("accept", "")
+            .action("nonce", nonce)
+            .action("tls-channel-binding", cb.as_str());
+        let token = tb.sign().await.unwrap().encode();
+
+        // postcard layout of Token::V1 with no identity: variant, None,
+        // Some, Sha256 variant, then the 32 fingerprint bytes
+        let mut raw = data_encoding::BASE64URL_NOPAD
+            .decode(token.as_bytes())
+            .unwrap();
+        assert_eq!(raw[..4], [0, 0, 1, 0], "token layout changed");
+        assert_eq!(raw[4..36], sha256_of(&key_path_b), "token layout changed");
+        raw[4..36].copy_from_slice(&sha256_of(&key_path_a));
+        let forged = data_encoding::BASE64URL_NOPAD.encode(&raw);
+
+        let header = format!("Bearer {forged}");
+        let err = check_request(
+            &auth,
+            "GET",
+            "/services",
+            Some(&header),
+            Some(nonce),
+            Some(&cb),
+        )
+        .expect_err("a signature by another key must fail");
+        let err = format!("{err:#}");
+        assert!(err.contains("token verification failed"), "{err}");
+        assert!(!err.contains("unknown key fingerprint"), "{err}");
+    }
+
+    /// Checks that a token naming no key is rejected before any signature
+    /// check, even when the signing key is authorized.
+    #[tokio::test]
+    async fn test_ssh_auth_rejects_a_token_without_fingerprint() {
+        let (auth, key_path) = make_test_ssh_auth();
+        let privkey = std::fs::read_to_string(&key_path).unwrap();
+        let privkey = ssh_key::PrivateKey::from_openssh(&privkey).unwrap();
+        let mut builder = sshauth::TokenSigner::using_private_key(privkey).unwrap();
+        // an identity instead of the fingerprint, the other way sshauth
+        // lets a token name its key
+        builder
+            .identity_filename("id_ed25519")
+            .magic_prefix(*b"vhbridge");
+        let signer = builder.build().unwrap();
+
+        let nonce = "test-nonce-no-fp-1234567890";
+        let cb = TlsChannelBinding::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        let mut tb = signer.sign_for();
+        tb.action("method", "GET")
+            .action("path", "/services")
+            .action("accept", "")
+            .action("nonce", nonce)
+            .action("tls-channel-binding", cb.as_str());
+        let header = format!("Bearer {}", tb.sign().await.unwrap().encode());
+
+        let err = check_request(
+            &auth,
+            "GET",
+            "/services",
+            Some(&header),
+            Some(nonce),
+            Some(&cb),
+        )
+        .expect_err("a token without a fingerprint must be rejected");
+        let err = format!("{err:#}");
+        assert!(err.contains("token carries no key fingerprint"), "{err}");
+        assert!(!err.contains("token verification failed"), "{err}");
     }
 
     #[tokio::test]

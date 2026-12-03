@@ -92,23 +92,23 @@ impl<'a> SignedParts<'a> {
         Ok(tb.sign().await?.encode())
     }
 
-    /// Check a token against `keys`.
+    /// Check a token against `key`.
     ///
     /// # Errors
     /// Returns an error if the token is malformed, too old, not signed
-    /// over these parts, or signed by a key that is not in `keys`.
+    /// over these parts, or not signed by `key`.
     pub fn verify(
         &self,
         token: &UnverifiedToken,
         max_skew_seconds: u64,
-        keys: &[PublicKey],
+        key: &PublicKey,
     ) -> Result<VerifiedToken> {
         token
             .verify_for()
             .magic_prefix(SSHAUTH_MAGIC_PREFIX)
             .max_skew_seconds(max_skew_seconds)
             .actions(self.actions())
-            .with_keys(keys)
+            .with_key(key)
             .context("token verification failed")
     }
 
