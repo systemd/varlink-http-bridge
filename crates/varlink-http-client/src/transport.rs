@@ -718,16 +718,16 @@ mod pin_tests {
             let server = identity("srv", None, false);
             let ca = identity("ca", None, true);
             let client = identity("cli", Some(&ca), false);
-            let server_cert = write("srv.pem", &server.pem);
-            let server_key = write("srv.key", &server.key.serialize_pem());
             let client_cert = ClientCert {
                 cert: write("cli.pem", &client.pem),
                 key: write("cli.key", &client.key.serialize_pem()),
             };
 
             let acceptor = tls::Acceptor::new(
-                server_cert.to_str().unwrap(),
-                server_key.to_str().unwrap(),
+                &[tls::ServerCert {
+                    cert: write("srv.pem", &server.pem),
+                    key: write("srv.key", &server.key.serialize_pem()),
+                }],
                 true,
             )
             .unwrap();
