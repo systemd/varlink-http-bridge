@@ -1240,6 +1240,10 @@ async fn route_call_service_post(
     call_varlink_method(&service, &method, &state, &conn_cache, mode, &call_args).await
 }
 
+/// The largest request the bridge accepts from a client, an HTTP body
+/// or a WebSocket message.
+const MAX_CLIENT_REQUEST: usize = 4 * 1024 * 1024;
+
 async fn route_ws(
     Path(varlink_socket): Path<String>,
     State(state): State<AppState>,
@@ -1254,6 +1258,10 @@ async fn route_ws(
         .await
         .map_err(|e| AppError::bad_gateway(format!("cannot connect to {unix_path}: {e}")))?;
 
+    // tungstenite's 64MiB default lets a client make us buffer that much
+    let ws = ws
+        .max_message_size(MAX_CLIENT_REQUEST)
+        .max_frame_size(MAX_CLIENT_REQUEST);
     Ok(ws.on_upgrade(move |ws_socket| handle_ws(ws_socket, varlink_stream)))
 }
 
@@ -1322,11 +1330,11 @@ async fn handle_ws(mut ws: WebSocket, unix: UnixStream) {
                     }
                     Message::Binary(bin) => {
                         debug!("ws recv binary: {} bytes", bin.len());
-                        bin.to_vec()
+                        bin
                     }
                     Message::Text(text) => {
                         debug!("ws recv text: {} bytes", text.len());
-                        text.as_bytes().to_vec()
+                        axum::body::Bytes::from(text)
                     }
                     Message::Close(frame) => {
                         debug!("ws recv close frame: {frame:?}");
@@ -1411,7 +1419,7 @@ fn create_router(
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
         .merge(api)
-        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_CLIENT_REQUEST))
 }
 
 async fn shutdown_signal() {
