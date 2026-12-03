@@ -37,3 +37,6 @@ Release notes for operators and users of the clients, newest first.
 * `varlink-httpd` serves each `varlink-httpd.tls.certificate.<name>`
   credential with the `varlink-httpd.tls.key.<name>` of the same name.
   The shipped unit imports them.
+
+* `varlink-httpd` ends a WebSocket connection when the client sends a
+  message larger than 4 MiB. The limit was 64 MiB before.
