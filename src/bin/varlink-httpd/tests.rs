@@ -1354,7 +1354,7 @@ fn test_mtls_watches_trust_credential_before_it_exists() {
     .unwrap();
     std::fs::copy(&pki.server_key_path, cred("varlink-httpd.tls.key.server")).unwrap();
 
-    let tls = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), true).unwrap();
+    let tls = resolve_tls_config(&[], None, Some(&creds(&creds_dir)), true).unwrap();
 
     let trust = tls.client_trust.expect("mTLS must carry a trust store");
     assert_eq!(
@@ -1528,7 +1528,7 @@ async fn test_tls_credentials_directory_fallback() {
     std::fs::copy(&pki.server_key_path, cred("varlink-httpd.tls.key.server")).unwrap();
 
     // No CLI flags; resolve_tls_config should pick up creds from the directory
-    let tls = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), false)
+    let tls = resolve_tls_config(&[], None, Some(&creds(&creds_dir)), false)
         .expect("credentials directory fallback failed");
 
     let varlink_dir = tempfile::tempdir().unwrap();
@@ -1632,23 +1632,6 @@ async fn test_varlinkctl_helper_mtls_no_client_cert() {
     );
 }
 
-#[test]
-fn test_tls_half_configured_is_rejected() {
-    let empty_dir = tempfile::tempdir().unwrap();
-    for (cert, key) in [
-        (Some("/nonexistent/cert.pem".to_string()), None),
-        (None, Some("/nonexistent/key.pem".to_string())),
-    ] {
-        let Err(err) = resolve_tls_config(cert, key, None, Some(&creds(&empty_dir)), false) else {
-            panic!("--cert and --key must be given together");
-        };
-        assert!(
-            format!("{err:#}").contains("must be specified together"),
-            "unexpected error: {err:#}"
-        );
-    }
-}
-
 /// Writes a self-signed certificate made by `openssl req` with `key_args`
 /// to `<name>.pem` in `dir`, and its key to `<name>-key.pem`.
 fn self_signed_with_openssl(
@@ -1684,6 +1667,8 @@ fn self_signed_with_openssl(
     pair
 }
 
+/// `openssl req` arguments for an Ed25519 key.
+const ED25519: &[&str] = &["-newkey", "ed25519"];
 /// `openssl req` arguments for an ECDSA P-384 key.
 const P384: &[&str] = &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384"];
 /// `openssl req` arguments for an ECDSA P-256 key.
@@ -1693,7 +1678,10 @@ const P256: &[&str] = &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"];
 #[test]
 fn test_tls_flags_replace_the_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let pair = self_signed_with_openssl(dir.path(), "p384", P384);
+    let certs = vec![
+        self_signed_with_openssl(dir.path(), "ed25519", ED25519),
+        self_signed_with_openssl(dir.path(), "p384", P384),
+    ];
     let creds_dir = tempfile::tempdir().unwrap();
     for name in [
         "varlink-httpd.tls.certificate.a",
@@ -1703,14 +1691,46 @@ fn test_tls_flags_replace_the_credentials() {
         std::fs::write(creds_dir.path().join(name), b"not PEM").unwrap();
     }
 
-    resolve_tls_config(
-        Some(pair.cert.to_str().unwrap().to_string()),
-        Some(pair.key.to_str().unwrap().to_string()),
-        None,
-        Some(&creds(&creds_dir)),
-        false,
-    )
-    .expect("the certificate on the command line must be used");
+    resolve_tls_config(&certs, None, Some(&creds(&creds_dir)), false)
+        .expect("the certificates on the command line must be used");
+}
+
+#[test_with::executable(openssl)]
+#[test]
+fn test_tls_flags_check_every_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let ed25519 = self_signed_with_openssl(dir.path(), "ed25519", ED25519);
+    let p384 = self_signed_with_openssl(dir.path(), "p384", P384);
+    let p256 = self_signed_with_openssl(dir.path(), "p256", P256);
+    let swapped = tls::ServerCert {
+        cert: p384.cert.clone(),
+        key: ed25519.key.clone(),
+    };
+
+    for (certs, expected) in [
+        (
+            vec![ed25519.clone(), swapped],
+            format!(
+                "certificate {} and key {} do not match",
+                p384.cert.display(),
+                ed25519.key.display()
+            ),
+        ),
+        (
+            vec![ed25519, p384.clone(), p256.clone()],
+            format!(
+                "certificates {} and {} have keys of the same type, \
+                 and only one certificate per key type can be served",
+                p384.cert.display(),
+                p256.cert.display()
+            ),
+        ),
+    ] {
+        let Err(err) = resolve_tls_config(&certs, None, None, false) else {
+            panic!("{certs:?} must be refused");
+        };
+        assert_eq!(err.to_string(), expected);
+    }
 }
 
 /// `openssl req` arguments for an RSA key.
@@ -1756,7 +1776,7 @@ fn test_tls_named_credentials_are_paired_in_order() {
     std::fs::write(dir.join("varlink-httpd.tls.certificate"), b"not PEM").unwrap();
 
     assert_eq!(crate::credential_certs(&creds(dir)).unwrap(), [a, b]);
-    resolve_tls_config(None, None, None, Some(&creds(dir)), false)
+    resolve_tls_config(&[], None, Some(&creds(dir)), false)
         .expect("the named credentials must be served");
 }
 
@@ -1803,7 +1823,7 @@ fn test_tls_unpaired_named_credentials_are_rejected() {
         {
             std::fs::write(creds_dir.path().join(name), b"").unwrap();
         }
-        let Err(err) = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), false) else {
+        let Err(err) = resolve_tls_config(&[], None, Some(&creds(&creds_dir)), false) else {
             panic!("{present:?} must be refused");
         };
         assert_eq!(format!("{err:#}"), expected);
@@ -1816,7 +1836,7 @@ fn test_tls_unlistable_credentials_directory_is_an_error() {
     let not_a_dir = dir.path().join("credentials");
     std::fs::write(&not_a_dir, b"").unwrap();
 
-    let Err(err) = resolve_tls_config(None, None, None, Some(&creds(&not_a_dir)), false) else {
+    let Err(err) = resolve_tls_config(&[], None, Some(&creds(&not_a_dir)), false) else {
         panic!("a credentials directory that is a file must be refused");
     };
     assert_eq!(
@@ -1843,7 +1863,7 @@ fn test_tls_named_credentials_of_the_same_key_type_are_rejected() {
         P256,
     );
 
-    let Err(err) = resolve_tls_config(None, None, None, Some(&creds(dir)), false) else {
+    let Err(err) = resolve_tls_config(&[], None, Some(&creds(dir)), false) else {
         panic!("P-384 and P-256 credentials must be refused");
     };
     let messages: Vec<String> = err.chain().take(2).map(ToString::to_string).collect();
@@ -2107,8 +2127,7 @@ fn cli_looking_up_credentials(
     crate::BridgeCli {
         binds: Vec::new(),
         varlink_sockets_path: String::new(),
-        cert: None,
-        key: None,
+        certs: Vec::new(),
         trust: None,
         require_mtls,
         authorized_keys: authorized_keys.map(std::path::PathBuf::from),
@@ -2166,8 +2185,10 @@ fn test_unread_credentials_reports_trust_without_mtls() {
 fn test_unread_credentials_reports_tls_material_hidden_by_explicit_paths() {
     let dir = creds_dir_with_everything();
     let cli = crate::BridgeCli {
-        cert: Some("/etc/ssl/server.pem".to_string()),
-        key: Some("/etc/ssl/server.key".to_string()),
+        certs: vec![tls::ServerCert {
+            cert: "/etc/ssl/server.pem".into(),
+            key: "/etc/ssl/server.key".into(),
+        }],
         trust: Some("/etc/ssl/ca.pem".to_string()),
         ..cli_looking_up_credentials(false, true, &[AuthMechanism::None], None)
     };
@@ -2179,6 +2200,34 @@ fn test_unread_credentials_reports_tls_material_hidden_by_explicit_paths() {
              ; varlink-httpd.tls.key.example (an explicit path takes priority)\
              ; trust (an explicit path takes priority){AND_SSH_KEYS}"
         ))
+    );
+}
+
+#[test]
+fn test_cli_pairs_repeated_cert_and_key_flags_in_order() {
+    let parser = lexopt::Parser::from_args([
+        "--auth=none",
+        "--require-mtls",
+        "--cert=mldsa.pem",
+        "--cert=ecdsa.pem",
+        "--key=mldsa-key.pem",
+        "--key=ecdsa-key.pem",
+    ]);
+    let Command::Bridge(cli) = crate::parse_cli(parser).unwrap() else {
+        panic!("the flags must select the bridge");
+    };
+    assert_eq!(
+        cli.certs,
+        [
+            tls::ServerCert {
+                cert: "mldsa.pem".into(),
+                key: "mldsa-key.pem".into(),
+            },
+            tls::ServerCert {
+                cert: "ecdsa.pem".into(),
+                key: "ecdsa-key.pem".into(),
+            },
+        ]
     );
 }
 

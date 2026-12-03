@@ -672,8 +672,7 @@ fn credential_certs(creds: &CredentialsLoader) -> anyhow::Result<Vec<tls::Server
 /// $`CREDENTIALS_DIRECTORY` (see systemd.exec(5)), then self-signed
 /// certificates generated and persisted under the state directory.
 fn resolve_tls_config(
-    cli_cert: Option<String>,
-    cli_key: Option<String>,
+    cli_certs: &[tls::ServerCert],
     cli_ca: Option<String>,
     creds: Option<&CredentialsLoader>,
     require_mtls: bool,
@@ -691,19 +690,8 @@ fn resolve_tls_config(
         .or_else(|| cred("trust"))
         .or_else(|| creds.map(|c| c.expected_path("trust").to_string_lossy().into_owned()));
 
-    match (cli_cert, cli_key) {
-        (Some(cert), Some(key)) => {
-            return load_tls_config(
-                &[tls::ServerCert {
-                    cert: cert.into(),
-                    key: key.into(),
-                }],
-                client_ca.as_deref(),
-                require_mtls,
-            );
-        }
-        (None, None) => {}
-        _ => bail!("--cert and --key must be specified together"),
+    if !cli_certs.is_empty() {
+        return load_tls_config(cli_certs, client_ca.as_deref(), require_mtls);
     }
     let certs = creds.map(credential_certs).transpose()?.unwrap_or_default();
     if !certs.is_empty() {
@@ -1633,8 +1621,8 @@ impl std::str::FromStr for BindAddr {
 struct BridgeCli {
     binds: Vec<BindAddr>,
     varlink_sockets_path: String,
-    cert: Option<String>,
-    key: Option<String>,
+    /// The pairs from `--cert=`/`--key=`, empty if none were given.
+    certs: Vec<tls::ServerCert>,
     trust: Option<String>,
     require_mtls: bool,
     authorized_keys: Option<std::path::PathBuf>,
@@ -1678,8 +1666,14 @@ fn print_help() {
                                             path, no symlinks)
           --cert=PATH                       TLS certificate PEM file
                                             (default: self-signed, generated
-                                            and persisted on first start)
-          --key=PATH                        TLS private key PEM file
+                                            and persisted on first start);
+                                            repeat to serve one certificate per
+                                            key type, e.g. ML-DSA-87 next to
+                                            ECDSA, clients get the one they
+                                            can verify
+          --key=PATH                        TLS private key PEM file, one per
+                                            --cert=: the n-th --key= belongs
+                                            to the n-th --cert=
           --trust=PATH                      CA certificate PEM for client verification
                                             (mTLS); implies --require-mtls
           --require-mtls                    require a verified client certificate. The CA
@@ -1756,13 +1750,13 @@ fn default_bind(insecure: bool) -> (String, Option<String>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_cli() -> anyhow::Result<Command> {
+fn parse_cli(mut parser: lexopt::Parser) -> anyhow::Result<Command> {
     use lexopt::prelude::*;
 
     let mut bind_strs: Vec<String> = Vec::new();
     let mut varlink_sockets_path = String::from("/run/varlink/registry");
-    let mut cert = None;
-    let mut key = None;
+    let mut certs = Vec::new();
+    let mut keys = Vec::new();
     let mut trust = None;
     let mut require_mtls = false;
     let mut authorized_keys = None;
@@ -1773,12 +1767,11 @@ fn parse_cli() -> anyhow::Result<Command> {
     let mut instance = None;
     let mut got_positional = false;
 
-    let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
         match arg {
             Long("bind") => bind_strs.push(parser.value()?.parse()?),
-            Long("cert") => cert = Some(parser.value()?.parse()?),
-            Long("key") => key = Some(parser.value()?.parse()?),
+            Long("cert") => certs.push(parser.value()?.parse()?),
+            Long("key") => keys.push(parser.value()?.parse()?),
             Long("trust") => trust = Some(parser.value()?.parse()?),
             Long("require-mtls") => require_mtls = true,
             Long("authorized-keys") => authorized_keys = Some(parser.value()?.into()),
@@ -1834,8 +1827,8 @@ fn parse_cli() -> anyhow::Result<Command> {
     // --trust would turn a setup that asked for mTLS into an open one.
     if insecure {
         for (name, set) in [
-            ("--cert=", cert.is_some()),
-            ("--key=", key.is_some()),
+            ("--cert=", !certs.is_empty()),
+            ("--key=", !keys.is_empty()),
             ("--trust=", trust.is_some()),
             ("--require-mtls", require_mtls),
         ] {
@@ -1880,11 +1873,12 @@ fn parse_cli() -> anyhow::Result<Command> {
 
     check_mechanism_flags(&auth, authorized_keys.is_some(), api_keys.is_some())?;
 
+    let certs = varlink_http_bridge::cert_flags::pair(certs, keys)?;
+
     Ok(Command::Bridge(BridgeCli {
         binds,
         varlink_sockets_path,
-        cert,
-        key,
+        certs,
         trust,
         require_mtls,
         authorized_keys,
@@ -1977,7 +1971,7 @@ fn unread_credentials_warning(creds: &CredentialsLoader, cli: &BridgeCli) -> Opt
     // certificates on the command line replace all certificate credentials
     let mut tls_credentials: Vec<_> = named_ids(NAMED_CERT_CREDENTIALS)
         .chain(named_ids(NAMED_KEY_CREDENTIALS))
-        .map(|id| (id, !cli.insecure, insecure, cli.cert.is_some()))
+        .map(|id| (id, !cli.insecure, insecure, !cli.certs.is_empty()))
         .collect();
     tls_credentials.push((
         "trust".to_string(),
@@ -2132,7 +2126,7 @@ async fn main() -> anyhow::Result<()> {
     // not using "tracing" crate here because its quite big (>1.2mb to the production build)
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
-    let command = parse_cli()?;
+    let command = parse_cli(lexopt::Parser::from_env())?;
 
     let cli = match command {
         #[cfg(feature = "sshauth")]
@@ -2163,8 +2157,7 @@ async fn main() -> anyhow::Result<()> {
         None
     } else {
         Some(resolve_tls_config(
-            cli.cert,
-            cli.key,
+            &cli.certs,
             cli.trust,
             creds.as_ref(),
             cli.require_mtls,

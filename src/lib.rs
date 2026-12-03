@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+pub mod cert_flags;
 pub mod listen;
 pub mod node_id;
 pub mod sysconf;

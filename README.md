@@ -338,8 +338,8 @@ usual `0.0.0.0:1031`. Use `--bind=` if more is needed.
 TLS flag names follow the systemd convention.
 
 ```
---cert=PATH    path to TLS certificate PEM file
---key=PATH     path to TLS private key PEM file
+--cert=PATH    path to TLS certificate PEM file (repeatable, see below)
+--key=PATH     path to TLS private key PEM file, one per --cert=
 --trust=PATH   path to CA certificate PEM for client verification (mTLS)
 --require-mtls require a verified client certificate
 --insecure     run over plain HTTP without any authentication (DANGEROUS,
@@ -374,6 +374,20 @@ the certificate it is shown on first contact. When ML-DSA support changes
 on either side, in the client's TLS library or in the OpenSSL the bridge
 is built against, the client is shown the other certificate and refuses
 the server until that line is replaced or deleted.
+
+`--cert=` and `--key=` replace the generated certificates with the
+named ones. Both can be given several times: the first `--key=` belongs
+to the first `--cert=`, the second to the second, and so on. The bridge
+serves all of them and shows each client the certificate its signature
+algorithms allow. Give two to serve a post-quantum ML-DSA-87 certificate
+to clients that can verify it and a classical one, such as ECDSA P-384,
+to all others:
+
+```console
+$ varlink-httpd --auth=ssh \
+    --cert=server-mldsa87.pem --key=server-mldsa87-key.pem \
+    --cert=server-p384.pem --key=server-p384-key.pem
+```
 
 #### systemd credentials
 
