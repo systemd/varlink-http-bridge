@@ -597,19 +597,12 @@ struct TlsConfig {
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn load_tls_config(
-    cert_path: &str,
-    key_path: &str,
+    certs: &[tls::ServerCert],
     client_ca_path: Option<&str>,
     require_client_cert: bool,
 ) -> anyhow::Result<TlsConfig> {
     Ok(TlsConfig {
-        acceptor: tls::Acceptor::new(
-            &[tls::ServerCert {
-                cert: cert_path.into(),
-                key: key_path.into(),
-            }],
-            require_client_cert,
-        )?,
+        acceptor: tls::Acceptor::new(certs, require_client_cert)?,
         // The CAs are configured per-handshake.
         client_trust: require_client_cert.then(|| Arc::new(ClientTrust::new(client_ca_path))),
         handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
@@ -644,12 +637,18 @@ fn resolve_tls_config(
         .or_else(|| creds.map(|c| c.expected_path("trust").to_string_lossy().into_owned()));
 
     match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (Some(cert), Some(key)) => load_tls_config(cert, key, client_ca.as_deref(), require_mtls),
+        (Some(cert), Some(key)) => load_tls_config(
+            &[tls::ServerCert {
+                cert: cert.into(),
+                key: key.into(),
+            }],
+            client_ca.as_deref(),
+            require_mtls,
+        ),
         (None, None) => {
             // TLS is not optional, generate a self-signed cert.
             let dir = tls_cert::state_dir()?;
-            let (cert_path, key_path) = tls_cert::load_or_generate(&dir)?;
-            tls_cert::print_pin(&cert_path)?;
+            let certs = tls_cert::load_or_generate(&dir)?;
             if require_mtls {
                 warn!(
                     "The server certificate is self-signed while mTLS is enabled. \
@@ -657,16 +656,7 @@ fn resolve_tls_config(
                      Pass --cert=/--key= issued by that CA, or have clients pin the key above."
                 );
             }
-            load_tls_config(
-                cert_path
-                    .to_str()
-                    .expect("failed to convert cert path to str"),
-                key_path
-                    .to_str()
-                    .expect("failed to convert key path to str"),
-                client_ca.as_deref(),
-                require_mtls,
-            )
+            load_tls_config(&certs, client_ca.as_deref(), require_mtls)
         }
         _ => bail!("--cert and --key must be specified together"),
     }

@@ -32,13 +32,50 @@ use varlink_http_bridge::tls;
 /// Ten years. A self-signed certificate has no revocation story.
 const VALIDITY_DAYS: u32 = 3650;
 
-/// P-256 rather than Ed25519: the certificate has to be accepted by whatever
-/// HTTP client a user reaches for, and ECDSA support is universal where
-/// Ed25519 certificate support still is not.
-fn generate_keypair() -> anyhow::Result<PKey<Private>> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).context("selecting P-256 curve")?;
-    let ec = EcKey::generate(&group).context("generating P-256 key")?;
-    PKey::from_ec_key(ec).context("wrapping EC key")
+/// The key algorithm of a generated certificate.
+#[derive(Debug, Clone, Copy)]
+enum KeyAlgorithm {
+    /// ECDSA on P-256, the certificate signed with SHA-256.
+    P256,
+}
+
+impl KeyAlgorithm {
+    /// The algorithms to generate certificates for, in the order their pins
+    /// are printed.
+    const GENERATED: &[Self] = &[Self::P256];
+
+    /// Returns the certificate and key files of this algorithm in `dir`.
+    fn paths(self, dir: &Path) -> tls::ServerCert {
+        let (cert, key) = match self {
+            Self::P256 => ("server-cert.pem", "server-key.pem"),
+        };
+        tls::ServerCert {
+            cert: dir.join(cert),
+            key: dir.join(key),
+        }
+    }
+
+    /// Generates a new private key of this algorithm.
+    fn generate_key(self) -> anyhow::Result<PKey<Private>> {
+        match self {
+            // P-256 rather than Ed25519: the certificate has to be accepted
+            // by whatever HTTP client a user reaches for, and ECDSA support
+            // is universal where Ed25519 certificate support still is not.
+            Self::P256 => {
+                let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)
+                    .context("selecting P-256 curve")?;
+                let ec = EcKey::generate(&group).context("generating P-256 key")?;
+                PKey::from_ec_key(ec).context("wrapping EC key")
+            }
+        }
+    }
+
+    /// Returns the digest to sign a certificate of this algorithm with.
+    fn digest(self) -> MessageDigest {
+        match self {
+            Self::P256 => MessageDigest::sha256(),
+        }
+    }
 }
 
 /// Names this host is likely to be reached by.
@@ -65,7 +102,11 @@ fn default_sans() -> Vec<String> {
     sans
 }
 
-fn build_self_signed(key: &PKey<Private>, sans: &[String]) -> anyhow::Result<X509> {
+fn build_self_signed(
+    algorithm: KeyAlgorithm,
+    key: &PKey<Private>,
+    sans: &[String],
+) -> anyhow::Result<X509> {
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_nid(Nid::COMMONNAME, "varlink-httpd")?;
     let name = name.build();
@@ -106,7 +147,7 @@ fn build_self_signed(key: &PKey<Private>, sans: &[String]) -> anyhow::Result<X50
     let ctx = builder.x509v3_context(None, None);
     builder.append_extension(san.build(&ctx)?)?;
 
-    builder.sign(key, MessageDigest::sha256())?;
+    builder.sign(key, algorithm.digest())?;
     Ok(builder.build())
 }
 
@@ -142,14 +183,28 @@ fn write_private(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Load the persisted self-signed certificate, or create one if absent.
-pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
-    let (cert_path, key_path) = (dir.join("server-cert.pem"), dir.join("server-key.pem"));
+/// Loads the self-signed certificates persisted in `dir`, generating any
+/// that are absent, and prints their pins.
+pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<Vec<tls::ServerCert>> {
+    let mut certs = Vec::with_capacity(KeyAlgorithm::GENERATED.len());
+    for &algorithm in KeyAlgorithm::GENERATED {
+        let pair = load_or_generate_pair(dir, algorithm)?;
+        print_pin(&pair.cert)?;
+        certs.push(pair);
+    }
+    Ok(certs)
+}
+
+/// Loads the persisted certificate and key of `algorithm` from `dir`, or
+/// generates them if both are absent.
+fn load_or_generate_pair(dir: &Path, algorithm: KeyAlgorithm) -> anyhow::Result<tls::ServerCert> {
+    let pair = algorithm.paths(dir);
+    let (cert_path, key_path) = (&pair.cert, &pair.key);
 
     match (cert_path.exists(), key_path.exists()) {
         (true, true) => {
-            check_secret_file(&key_path, SecretAccess::OwnerOnly)?;
-            return Ok((cert_path, key_path));
+            check_secret_file(key_path, SecretAccess::OwnerOnly)?;
+            return Ok(pair);
         }
         (false, false) => {}
         // Regenerating would silently invalidate every client pin, so leave
@@ -163,17 +218,17 @@ pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)>
     }
 
     let sans = default_sans();
-    let key = generate_keypair()?;
-    let cert = build_self_signed(&key, &sans)?;
+    let key = algorithm.generate_key()?;
+    let cert = build_self_signed(algorithm, &key, &sans)?;
 
     write_private(
-        &key_path,
+        key_path,
         &key.private_key_to_pem_pkcs8()
             .context("encoding private key")?,
         0o600,
     )?;
     write_private(
-        &cert_path,
+        cert_path,
         &cert.to_pem().context("encoding certificate")?,
         0o644,
     )?;
@@ -183,13 +238,13 @@ pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)>
         cert_path.display(),
         sans.join(", ")
     );
-    Ok((cert_path, key_path))
+    Ok(pair)
 }
 
 /// Announce the pin clients must verify the server against: what
 /// `varlinkctl-http` records in `known-hosts`, and what curl takes via
 /// `--pinnedpubkey`.
-pub(crate) fn print_pin(cert_path: &Path) -> anyhow::Result<()> {
+fn print_pin(cert_path: &Path) -> anyhow::Result<()> {
     let pem =
         std::fs::read(cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
     let certs = tls::Certificate::from_pem_bundle(&pem)
@@ -211,91 +266,137 @@ mod tests {
     }
 
     #[test]
-    fn generates_a_usable_pair_on_first_run() {
+    fn generates_a_usable_set_on_first_run() {
         let dir = tmpdir();
-        let (cert_path, key_path) = load_or_generate(dir.path()).unwrap();
-        assert!(cert_path.exists() && key_path.exists());
+        let certs = load_or_generate(dir.path()).unwrap();
+        let expected: Vec<_> = KeyAlgorithm::GENERATED
+            .iter()
+            .map(|algorithm| algorithm.paths(dir.path()))
+            .collect();
+        assert_eq!(certs, expected);
+        for pair in &certs {
+            assert!(pair.cert.exists() && pair.key.exists(), "{pair:?}");
+        }
 
-        // the pair must actually load as a TLS server identity
-        crate::load_tls_config(
-            cert_path.to_str().unwrap(),
-            key_path.to_str().unwrap(),
-            None,
-            false,
-        )
-        .expect("generated material must build an acceptor");
+        // the set must actually load as a TLS server identity
+        crate::load_tls_config(&certs, None, false)
+            .expect("generated material must build an acceptor");
+    }
+
+    #[test]
+    fn first_run_writes_the_expected_files() {
+        let dir = tmpdir();
+        load_or_generate(dir.path()).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["server-cert.pem", "server-key.pem"]);
     }
 
     #[test]
     fn key_is_written_0600_and_cert_world_readable() {
         let dir = tmpdir();
-        let (cert_path, key_path) = load_or_generate(dir.path()).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&key_path), 0o600);
-        assert_eq!(mode(&cert_path), 0o644);
+        for pair in load_or_generate(dir.path()).unwrap() {
+            assert_eq!(mode(&pair.key), 0o600, "{}", pair.key.display());
+            assert_eq!(mode(&pair.cert), 0o644, "{}", pair.cert.display());
+        }
     }
 
     #[test]
-    fn second_run_reuses_the_same_key_so_pins_survive() {
+    fn second_run_reuses_the_same_keys_so_pins_survive() {
         let dir = tmpdir();
-        let (cert_a, _) = load_or_generate(dir.path()).unwrap();
-        let pin = |path: &Path| {
-            tls::Certificate::from_pem_bundle(&std::fs::read(path).unwrap()).unwrap()[0]
+        let pin = |pair: &tls::ServerCert| {
+            let pem = std::fs::read(&pair.cert).unwrap();
+            tls::Certificate::from_pem_bundle(&pem).unwrap()[0]
                 .public_key_pin()
                 .unwrap()
         };
-        let pin_a = pin(&cert_a);
+        let pins_a: Vec<_> = load_or_generate(dir.path())
+            .unwrap()
+            .iter()
+            .map(pin)
+            .collect();
+        let pins_b: Vec<_> = load_or_generate(dir.path())
+            .unwrap()
+            .iter()
+            .map(pin)
+            .collect();
 
-        let (cert_b, _) = load_or_generate(dir.path()).unwrap();
-        let pin_b = pin(&cert_b);
-
-        assert_eq!(pin_a, pin_b, "regeneration must not invalidate client pins");
+        assert_eq!(
+            pins_a, pins_b,
+            "regeneration must not invalidate client pins"
+        );
     }
 
     #[test]
     fn refuses_a_half_written_pair() {
-        let dir = tmpdir();
-        let (cert_path, key_path) = load_or_generate(dir.path()).unwrap();
-        std::fs::remove_file(&key_path).unwrap();
+        for &algorithm in KeyAlgorithm::GENERATED {
+            for remove_key in [true, false] {
+                let dir = tmpdir();
+                load_or_generate(dir.path()).unwrap();
+                let pair = algorithm.paths(dir.path());
+                let (removed, surviving) = if remove_key {
+                    (&pair.key, &pair.cert)
+                } else {
+                    (&pair.cert, &pair.key)
+                };
+                std::fs::remove_file(removed).unwrap();
 
-        let err = load_or_generate(dir.path()).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("incomplete"),
-            "expected an incomplete-material error, got: {err:#}"
-        );
-        assert!(cert_path.exists(), "the surviving half must be left alone");
+                let err = load_or_generate(dir.path()).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("incomplete"),
+                    "expected an incomplete-material error without {}, got: {err:#}",
+                    removed.display()
+                );
+                assert!(
+                    surviving.exists(),
+                    "the surviving half {} must be left alone",
+                    surviving.display()
+                );
+            }
+        }
     }
 
     #[test]
     fn refuses_a_world_readable_key() {
-        let dir = tmpdir();
-        let (_, key_path) = load_or_generate(dir.path()).unwrap();
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for &algorithm in KeyAlgorithm::GENERATED {
+            let dir = tmpdir();
+            load_or_generate(dir.path()).unwrap();
+            let key = algorithm.paths(dir.path()).key;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let err = load_or_generate(dir.path()).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("0644"),
-            "expected a permissions error naming the mode, got: {err:#}"
-        );
+            let err = load_or_generate(dir.path()).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("0644"),
+                "expected a permissions error naming the mode of {}, got: {err:#}",
+                key.display()
+            );
+        }
     }
 
     #[test]
-    fn cert_carries_the_loopback_sans() {
+    fn certs_carry_the_loopback_sans() {
         let dir = tmpdir();
-        let (cert_path, _) = load_or_generate(dir.path()).unwrap();
-        let cert = X509::from_pem(&std::fs::read(cert_path).unwrap()).unwrap();
-        let san = cert.subject_alt_names().expect("cert must carry SANs");
-        let dns: Vec<String> = san
-            .iter()
-            .filter_map(|n| n.dnsname().map(String::from))
-            .collect();
-        assert!(
-            dns.contains(&"localhost".to_string()),
-            "got DNS SANs {dns:?}"
-        );
-        assert!(
-            san.iter().any(|n| n.ipaddress().is_some()),
-            "loopback IP SANs must be present"
-        );
+        for pair in load_or_generate(dir.path()).unwrap() {
+            let cert = X509::from_pem(&std::fs::read(&pair.cert).unwrap()).unwrap();
+            let san = cert.subject_alt_names().expect("cert must carry SANs");
+            let dns: Vec<String> = san
+                .iter()
+                .filter_map(|n| n.dnsname().map(String::from))
+                .collect();
+            assert!(
+                dns.contains(&"localhost".to_string()),
+                "got DNS SANs {dns:?} in {}",
+                pair.cert.display()
+            );
+            assert!(
+                san.iter().any(|n| n.ipaddress().is_some()),
+                "loopback IP SANs must be present in {}",
+                pair.cert.display()
+            );
+        }
     }
 }
