@@ -53,16 +53,24 @@ pub fn fetch(source: &str) -> anyhow::Result<AuthorizedKeys> {
     fetch_url(&resolve_key_url(source)?)
 }
 
-/// Fetch and validate the authorized keys at `url`, without the checks
-/// of [`resolve_key_url`].
+/// Fetches and validates the authorized keys at `url`, which has to be
+/// `https://` on every hop; a redirect to `http://` is refused.
 fn fetch_url(url: &str) -> anyhow::Result<AuthorizedKeys> {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .build();
+    // resolve_key_url checks the scheme of the source only; a redirect
+    // to http:// would still fetch the keys in the clear
     let agent = ureq::config::Config::builder()
         .tls_config(tls)
+        .https_only(true)
         .build()
         .new_agent();
+    fetch_with(&agent, url)
+}
+
+/// Fetches and validates the authorized keys at `url` with `agent`.
+fn fetch_with(agent: &ureq::Agent, url: &str) -> anyhow::Result<AuthorizedKeys> {
     let text = agent
         .get(url)
         .call()
@@ -126,10 +134,16 @@ mod tests {
         url
     }
 
+    /// Returns an agent that accepts plain HTTP.
+    fn plain_agent() -> ureq::Agent {
+        // the local test server speaks plain HTTP, which fetch_url refuses
+        ureq::config::Config::builder().build().new_agent()
+    }
+
     #[test]
     fn fetch_url_returns_the_served_keys() {
         let body = format!("{ED25519_KEY}\n");
-        let imported = fetch_url(&serve_once("200 OK", &body)).unwrap();
+        let imported = fetch_with(&plain_agent(), &serve_once("200 OK", &body)).unwrap();
         assert_eq!(imported.text, body);
         assert_eq!(imported.keys.len(), 1);
         assert_eq!(imported.keys[0].to_openssh().unwrap(), ED25519_KEY);
@@ -146,11 +160,22 @@ mod tests {
             ("200 OK", "", "no valid SSH public keys"),
             ("404 Not Found", "Not Found", "failed to fetch keys"),
         ] {
-            let Err(err) = fetch_url(&serve_once(status, body)) else {
+            let Err(err) = fetch_with(&plain_agent(), &serve_once(status, body)) else {
                 panic!("{status} {body:?} was accepted");
             };
             assert!(format!("{err:#}").contains(expected), "{err:#}");
         }
+    }
+
+    /// Checks that `fetch_url` refuses a plain `http://` URL.
+    #[test]
+    fn fetch_url_refuses_plain_http() {
+        // the agent refuses the scheme before it connects, so nothing
+        // listens here; a redirect to http:// runs into the same refusal
+        let Err(err) = fetch_url("http://127.0.0.1:1/keys") else {
+            panic!("a plain http:// URL was fetched");
+        };
+        assert!(format!("{err:#}").contains("https only"), "{err:#}");
     }
 
     #[test]
