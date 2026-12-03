@@ -184,6 +184,14 @@ async fn run_test_server_with_auth(
     varlink_sockets_path: &str,
     authenticators: Vec<Box<dyn Authenticator>>,
 ) -> TestServer<std::net::SocketAddr> {
+    run_test_server_with_timeout(varlink_sockets_path, authenticators, HEADER_READ_TIMEOUT).await
+}
+
+async fn run_test_server_with_timeout(
+    varlink_sockets_path: &str,
+    authenticators: Vec<Box<dyn Authenticator>>,
+    header_read_timeout: Duration,
+) -> TestServer<std::net::SocketAddr> {
     // the logger is process-global and installed once, so leaving it to
     // individual tests makes debug output depend on execution order
     init_test_logger();
@@ -202,6 +210,7 @@ async fn run_test_server_with_auth(
             None,
             varlink_sockets_at(&varlink_sockets_path),
             authenticators,
+            header_read_timeout,
         )
         .await
         .expect("server failed");
@@ -898,6 +907,136 @@ async fn test_ws_fragmented_message_over_the_limit_ends_the_connection() {
     .await;
 }
 
+/// The header read timeout of [`run_impatient_test_server`].
+const SHORT_HEADER_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Starts a server with [`SHORT_HEADER_READ_TIMEOUT`].
+async fn run_impatient_test_server(stub: &StubVarlinkSocket) -> TestServer<std::net::SocketAddr> {
+    run_test_server_with_timeout(
+        stub.path.to_str().expect("stub path not utf8"),
+        vec![Box::new(crate::AllowAllAuthenticator { reason: "test" })],
+        SHORT_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
+
+/// Asserts that the server closes `conn` within a few seconds.
+async fn assert_closed_by_server(conn: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = [0; 1024];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(1..) = conn.read(&mut buf).await {}
+    })
+    .await
+    .expect("the server did not close the connection");
+}
+
+#[tokio::test]
+async fn test_a_silent_connection_ends() {
+    let stub = run_stub_varlink_socket(false);
+    let server = run_impatient_test_server(&stub).await;
+    let mut conn = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+
+    assert_closed_by_server(&mut conn).await;
+}
+
+#[tokio::test]
+async fn test_slow_request_headers_end_the_connection() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let stub = run_stub_varlink_socket(false);
+    let server = run_impatient_test_server(&stub).await;
+    let mut conn = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    conn.write_all(b"GET /hea").await.unwrap();
+
+    assert_closed_by_server(&mut conn).await;
+}
+
+#[tokio::test]
+async fn test_an_idle_kept_alive_connection_ends() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let stub = run_stub_varlink_socket(false);
+    let server = run_impatient_test_server(&stub).await;
+    let mut conn = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    conn.write_all(b"GET /health HTTP/1.1\r\nHost: bridge\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut response = Vec::new();
+    let mut buf = [0; 1024];
+    while !response.ends_with(b"\r\n\r\n") {
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed before the response was complete");
+        response.extend_from_slice(&buf[..n]);
+    }
+    let response = String::from_utf8(response).unwrap().to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200"), "{response}");
+    // otherwise the close below would not be the timeout
+    assert!(!response.contains("connection: close"), "{response}");
+
+    assert_closed_by_server(&mut conn).await;
+}
+
+/// Checks that the timeout does not end an upgraded connection.
+#[tokio::test]
+async fn test_an_idle_websocket_stays_open() {
+    let stub = run_stub_varlink_socket(true);
+    let server = run_impatient_test_server(&stub).await;
+    let url = format!("ws://{}/ws/services/io.test.Stub", server.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("WS connect failed");
+
+    tokio::time::sleep(SHORT_HEADER_READ_TIMEOUT * 3).await;
+
+    ws.close(None).await.expect("WS close failed");
+    assert_ws_closed_cleanly(&mut ws).await;
+}
+
+/// Checks that the timeout does not end a request that waits for its reply.
+#[tokio::test]
+async fn test_a_slow_varlink_reply_is_not_timed_out() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let tmpdir = tempfile::tempdir().expect("failed to create tempdir");
+    let path = tmpdir.path().join("io.test.Stub");
+    let listener = tokio::net::UnixListener::bind(&path).expect("failed to bind stub socket");
+    let handle = tokio::spawn(async move {
+        let (conn, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = tokio::io::split(conn);
+        let mut call = Vec::new();
+        tokio::io::BufReader::new(rd)
+            .read_until(0, &mut call)
+            .await
+            .unwrap();
+        tokio::time::sleep(SHORT_HEADER_READ_TIMEOUT * 3).await;
+        wr.write_all(b"{\"parameters\":{\"answer\":42}}\0")
+            .await
+            .unwrap();
+    });
+    let stub = StubVarlinkSocket {
+        _tmpdir: tmpdir,
+        path,
+        handle,
+    };
+    let server = run_impatient_test_server(&stub).await;
+
+    let res = Client::new()
+        .post(format!(
+            "http://{}/call/io.test.Stub/io.test.Stub.Slow",
+            server.addr
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("call failed");
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.expect("reply is not JSON");
+    assert_eq!(body, json!({"answer": 42}));
+}
+
 #[tokio::test]
 async fn test_ws_close_from_client_is_answered() {
     let stub = run_stub_varlink_socket(true);
@@ -1402,6 +1541,7 @@ async fn run_test_tls_server_with_auth(
             Some(tls_config),
             varlink_sockets_at(&varlink_sockets_path),
             authenticators,
+            HEADER_READ_TIMEOUT,
         )
         .await
         .expect("server failed");
@@ -2363,6 +2503,7 @@ fn run_test_vsock_server(varlink_sockets_path: &str) -> TestServer<u32> {
             None,
             varlink_sockets_at(&varlink_sockets_path),
             Vec::new(),
+            HEADER_READ_TIMEOUT,
         )
         .await
         .expect("vsock server failed");

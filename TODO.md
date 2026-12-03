@@ -26,10 +26,17 @@
   who still need a classical certificate can supply one with
   `--cert`/`--key`. Only after `ossl350` drop.
 
-* Nothing bounds TLS handshakes. Every accepted connection is spawned into its
-  own task before anything authenticates it, and a peer that stalls mid-handshake
-  keeps that task, so an unauthenticated client can pin an unbounded number of
-  them. Wants a concurrency limit and a handshake timeout.
+* Nothing bounds the number of connections. Every accepted connection is
+  spawned into its own task before anything authenticates it, and while the
+  TLS handshake and the request headers are timed out now, an unauthenticated
+  client can still pin an unbounded number of tasks for that long. Wants a
+  concurrency limit.
+
+* Go back to `axum::serve` with axum 0.9 and drop our own accept loop.
+  From 0.9 on `axum::serve` sets the timer that makes hyper time out the
+  request headers. The timeout is fixed at hyper's default of 30s there,
+  so the tests that run with a short timeout need another approach or a
+  setter in axum.
 
 * `--auth=ssh` has no post-quantum signatures: `sshauth` only knows
   Ed25519, ECDSA P-256 and their FIDO variants. Add

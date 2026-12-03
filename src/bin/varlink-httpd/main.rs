@@ -7,17 +7,19 @@
 use anyhow::{Context, bail};
 use async_stream::stream;
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
-    extract::connect_info::Connected,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
-    serve::IncomingStream,
 };
+use futures_util::FutureExt as _;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use listenfd::ListenFd;
 use log::{debug, error, info, warn};
 use regex_lite::Regex;
@@ -26,12 +28,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
+use std::pin::pin;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::signal;
+use tokio::sync::watch;
 use tokio_vsock::VsockListener;
+use tower::{Layer as _, ServiceExt as _};
 use varlink_http_bridge::TlsChannelBinding;
 use varlink_http_bridge::sysconf::CredentialsLoader;
 use varlink_http_bridge::tls;
@@ -285,7 +290,7 @@ type VarlinkConns = HashMap<String, Arc<tokio::sync::Mutex<zlink::tokio::unix::C
 
 /// Per-HTTP-connection cache of varlink unix socket connections.
 ///
-/// Created once when an HTTP connection is accepted (via [`Connected`])
+/// Created once when an HTTP connection is accepted
 /// and shared across all requests on that connection.  When the HTTP
 /// connection closes the cache is dropped, closing the varlink sockets.
 ///
@@ -305,10 +310,17 @@ impl VarlinkConnCache {
     }
 }
 
-impl Connected<IncomingStream<'_, PlainListener>> for VarlinkConnCache {
-    fn connect_info(target: IncomingStream<'_, PlainListener>) -> Self {
-        info!("New connection from {}", target.remote_addr());
-        Self::new(None)
+/// The stream of a transport, implemented once per transport and peer
+/// address type.
+trait ConnectedIo<A> {
+    /// Logs the new connection and returns the cache its requests share.
+    fn connect_info(&self, addr: &A) -> VarlinkConnCache;
+}
+
+impl ConnectedIo<std::net::SocketAddr> for tokio::net::TcpStream {
+    fn connect_info(&self, addr: &std::net::SocketAddr) -> VarlinkConnCache {
+        info!("New connection from {addr}");
+        VarlinkConnCache::new(None)
     }
 }
 
@@ -441,30 +453,140 @@ impl axum::serve::Listener for PlainListener {
     }
 }
 
-impl Connected<IncomingStream<'_, AsyncTlsListener<PlainListener>>> for VarlinkConnCache {
-    fn connect_info(target: IncomingStream<'_, AsyncTlsListener<PlainListener>>) -> Self {
-        let stream = target.io();
-        log_tls_connection(stream, target.remote_addr());
-        let tls_channel_binding = tls::channel_binding(stream);
-        Self::new(Some(tls_channel_binding))
+impl<S> ConnectedIo<std::net::SocketAddr> for tls::Stream<S> {
+    fn connect_info(&self, addr: &std::net::SocketAddr) -> VarlinkConnCache {
+        log_tls_connection(self, addr);
+        VarlinkConnCache::new(Some(tls::channel_binding(self)))
     }
 }
 
-impl Connected<IncomingStream<'_, VsockListener>> for VarlinkConnCache {
-    fn connect_info(target: IncomingStream<'_, VsockListener>) -> Self {
-        let peer = target.remote_addr();
+impl ConnectedIo<tokio_vsock::VsockAddr> for tokio_vsock::VsockStream {
+    fn connect_info(&self, peer: &tokio_vsock::VsockAddr) -> VarlinkConnCache {
         info!("New vsock connection from CID {}", peer.cid());
-        Self::new(None)
+        VarlinkConnCache::new(None)
     }
 }
 
-impl Connected<IncomingStream<'_, AsyncTlsListener<VsockListener>>> for VarlinkConnCache {
-    fn connect_info(target: IncomingStream<'_, AsyncTlsListener<VsockListener>>) -> Self {
-        let peer = target.remote_addr();
+impl<S> ConnectedIo<tokio_vsock::VsockAddr> for tls::Stream<S> {
+    fn connect_info(&self, peer: &tokio_vsock::VsockAddr) -> VarlinkConnCache {
         info!("New TLS vsock connection from CID {}", peer.cid());
-        let tls_channel_binding = tls::channel_binding(target.io());
-        Self::new(Some(tls_channel_binding))
+        VarlinkConnCache::new(Some(tls::channel_binding(self)))
     }
+}
+
+/// How long a client may take to send the headers of a request. The wait
+/// for the next request on a kept-alive connection counts too.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Serves `app` on `listener` until the shutdown signal, then waits for
+/// the open connections to finish their request.
+//
+// TODO: go back to axum::serve with axum 0.9, see TODO.md
+//
+// This and handle_connection() are WithGracefulShutdown::run() and
+// handle_connection() of axum 0.8.9, which cannot set the hyper timer:
+// https://github.com/tokio-rs/axum/blob/axum-v0.8.9/axum/src/serve/mod.rs#L267-L416
+// That code is Copyright (c) 2019 axum Contributors, MIT license, see
+// https://github.com/tokio-rs/axum/blob/axum-v0.8.9/axum/LICENSE
+// The differences to it:
+// - the timer, as in axum 0.9, and a timeout the tests can shorten
+// - HTTP/1 only, the protocol detection of the auto builder has no timeout
+// - the connect info is set here, an IncomingStream for a make service
+//   cannot be built outside of axum
+async fn serve<L>(mut listener: L, app: Router, header_read_timeout: Duration)
+where
+    L: axum::serve::Listener,
+    L::Io: ConnectedIo<L::Addr>,
+{
+    let (signal_tx, signal_rx) = watch::channel(());
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        debug!("received graceful shutdown signal. Telling tasks to shutdown");
+        drop(signal_rx);
+    });
+
+    let (close_tx, close_rx) = watch::channel(());
+
+    loop {
+        let (io, remote_addr) = tokio::select! {
+            conn = listener.accept() => conn,
+            () = signal_tx.closed() => {
+                debug!("signal received, not accepting new connections");
+                break;
+            }
+        };
+
+        handle_connection::<L>(
+            &app,
+            header_read_timeout,
+            &signal_tx,
+            &close_rx,
+            io,
+            &remote_addr,
+        );
+    }
+
+    drop(close_rx);
+    drop(listener);
+
+    debug!(
+        "waiting for {} task(s) to finish",
+        close_tx.receiver_count()
+    );
+    close_tx.closed().await;
+}
+
+fn handle_connection<L>(
+    app: &Router,
+    header_read_timeout: Duration,
+    signal_tx: &watch::Sender<()>,
+    close_rx: &watch::Receiver<()>,
+    io: L::Io,
+    remote_addr: &L::Addr,
+) where
+    L: axum::serve::Listener,
+    L::Io: ConnectedIo<L::Addr>,
+{
+    let conn_cache = io.connect_info(remote_addr);
+    let io = TokioIo::new(io);
+
+    let tower_service = Extension(ConnectInfo(conn_cache))
+        .layer(app.clone())
+        .map_request(|req: Request<Incoming>| req.map(Body::new));
+
+    let hyper_service = TowerToHyperService::new(tower_service);
+    let signal_tx = signal_tx.clone();
+    let close_rx = close_rx.clone();
+
+    tokio::spawn(async move {
+        // not the auto builder of axum: its protocol detection waits for
+        // the first bytes of the client without a timeout
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        // not in axum 0.8.9: without a timer hyper applies no timeout
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(header_read_timeout);
+
+        let mut conn = pin!(builder.serve_connection(io, hyper_service).with_upgrades());
+        let mut signal_closed = pin!(signal_tx.closed().fuse());
+
+        loop {
+            tokio::select! {
+                result = conn.as_mut() => {
+                    if let Err(err) = result {
+                        debug!("failed to serve connection: {err:#}");
+                    }
+                    break;
+                }
+                () = &mut signal_closed => {
+                    debug!("signal received in task, starting graceful shutdown");
+                    conn.as_mut().graceful_shutdown();
+                }
+            }
+        }
+
+        drop(close_rx);
+    });
 }
 
 /// The CAs that client certificates are verified against, re-read when the
@@ -1505,35 +1627,21 @@ async fn serve_listener(
     listener: Transport,
     tls_config: Option<TlsConfig>,
     app: Router,
+    header_read_timeout: Duration,
 ) -> anyhow::Result<()> {
-    let make_svc = app.into_make_service_with_connect_info::<VarlinkConnCache>();
-
+    let timeout = header_read_timeout;
     match (listener, tls_config) {
-        (Transport::Vsock(l), Some(config)) => {
-            axum::serve(AsyncTlsListener::new(l, config)?, make_svc)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+        (Transport::Vsock(l), Some(tls)) => {
+            serve(AsyncTlsListener::new(l, tls)?, app, timeout).await;
         }
-        (Transport::Vsock(l), None) => {
-            axum::serve(l, make_svc)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
-        }
-        (Transport::Tcp(l), Some(config)) => {
+        (Transport::Vsock(l), None) => serve(l, app, timeout).await,
+        (Transport::Tcp(l), Some(tls)) => {
             let plain = PlainListener { inner: l };
-            axum::serve(AsyncTlsListener::new(plain, config)?, make_svc)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            serve(AsyncTlsListener::new(plain, tls)?, app, timeout).await;
         }
-        (Transport::Tcp(l), None) => {
-            axum::serve(PlainListener { inner: l }, make_svc)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
-        }
-        (Transport::Relay(l), Some(config)) => {
-            axum::serve(AsyncTlsListener::new(l, config)?, make_svc)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+        (Transport::Tcp(l), None) => serve(PlainListener { inner: l }, app, timeout).await,
+        (Transport::Relay(l), Some(tls)) => {
+            serve(AsyncTlsListener::new(l, tls)?, app, timeout).await;
         }
         (Transport::Relay(_), None) => {
             unreachable!("--relay is refused together with --insecure");
@@ -1549,9 +1657,10 @@ async fn start_server(
     tls_config: Option<TlsConfig>,
     varlink_sockets: VarlinkSockets,
     authenticators: Vec<Box<dyn Authenticator>>,
+    header_read_timeout: Duration,
 ) -> anyhow::Result<()> {
     let app = create_router(varlink_sockets, authenticators);
-    serve_listener(listener, tls_config, app).await
+    serve_listener(listener, tls_config, app, header_read_timeout).await
 }
 
 #[derive(Debug)]
@@ -2232,7 +2341,9 @@ async fn main() -> anyhow::Result<()> {
             cli.varlink_sockets_path
         );
         let app_clone = app.clone();
-        join_set.spawn(async move { serve_listener(listener, tls, app_clone).await });
+        join_set.spawn(async move {
+            serve_listener(listener, tls, app_clone, HEADER_READ_TIMEOUT).await
+        });
     }
 
     // Wait for all listeners; propagate the first error
