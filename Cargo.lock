@@ -2926,6 +2926,8 @@ dependencies = [
  "h2",
  "http",
  "httparse",
+ "hyper",
+ "hyper-util",
  "indoc",
  "lexopt",
  "listenfd",

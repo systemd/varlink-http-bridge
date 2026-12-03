@@ -10,8 +10,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::extract::connect_info::Connected;
-use axum::serve::IncomingStream;
 use log::error;
 use tokio::sync::mpsc;
 
@@ -64,13 +62,10 @@ impl axum::serve::Listener for TunnelListener {
     }
 }
 
-impl Connected<IncomingStream<'_, crate::AsyncTlsListener<TunnelListener>>>
-    for crate::VarlinkConnCache
-{
-    fn connect_info(target: IncomingStream<'_, crate::AsyncTlsListener<TunnelListener>>) -> Self {
-        let stream = target.io();
-        crate::log_tls_connection(stream, target.remote_addr());
-        Self::new(Some(varlink_http_bridge::tls::channel_binding(stream)))
+impl<S> crate::ConnectedIo<TunnelPeer> for varlink_http_bridge::tls::Stream<S> {
+    fn connect_info(&self, peer: &TunnelPeer) -> crate::VarlinkConnCache {
+        crate::log_tls_connection(self, peer);
+        crate::VarlinkConnCache::new(Some(varlink_http_bridge::tls::channel_binding(self)))
     }
 }
 

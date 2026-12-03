@@ -40,6 +40,10 @@ varlink-http-client = { path = "crates/varlink-http-client", default-features = 
 anyhow = "1.0.100"
 async-stream = "0.3"
 axum = { version = "0.8.8", features = ["ws"] }
+# for the connection loop, all three are dependencies of axum already
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
 http = "1"
 # 0.4.15 made poll_capacity() stop returning Some(Ok(0)), which tunnel::TunnelStream relies on
 h2 = "0.4.15"
@@ -81,7 +85,6 @@ varlink-http-bridge = { path = ".", default-features = false, features = ["test-
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 test-with = { version = "0.17", default-features = false, features = ["runtime", "executable"] }
 tempfile = "3.27"
-tower = { version = "0.5", features = ["util"] }
 # test-util for paused time in the tunnel open timeout test
 tokio = { version = "1.49.0", features = ["test-util"] }
 
