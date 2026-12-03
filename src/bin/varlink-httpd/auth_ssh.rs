@@ -242,6 +242,9 @@ struct NonceStore {
     max_age: std::time::Duration,
 }
 
+/// The longest nonce accepted.
+const NONCE_MAX_LEN: usize = 256;
+
 impl NonceStore {
     fn new(max_skew_secs: u64) -> Self {
         Self {
@@ -254,6 +257,16 @@ impl NonceStore {
     fn check_and_insert_and_prune_old(&mut self, nonce: &str) -> anyhow::Result<()> {
         if nonce.len() < 16 {
             anyhow::bail!("nonce too short ({} bytes, minimum 16)", nonce.len());
+        }
+        // every accepted nonce is kept for twice the skew, so the store
+        // holds the request rate times that window times the length of a
+        // nonce; the first two are the server's choice, this bounds the
+        // third
+        if nonce.len() > NONCE_MAX_LEN {
+            anyhow::bail!(
+                "nonce too long ({} bytes, maximum {NONCE_MAX_LEN})",
+                nonce.len()
+            );
         }
 
         let now = Instant::now();
@@ -465,5 +478,22 @@ impl Authenticator for SshKeyAuthenticator {
             fp = verified.fingerprint()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonce_store_bounds_the_nonce_length() {
+        let mut store = NonceStore::new(60);
+        store
+            .check_and_insert_and_prune_old(&"n".repeat(NONCE_MAX_LEN))
+            .expect("a nonce at the bound is accepted");
+        let err = store
+            .check_and_insert_and_prune_old(&"n".repeat(NONCE_MAX_LEN + 1))
+            .unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err:#}");
     }
 }
