@@ -32,8 +32,12 @@ usage: varlink-relayd --insecure [options]
 options:
   --bind-node ADDR    where nodes dial in (default 127.0.0.1:2062)
   --bind-caller ADDR  where callers CONNECT (default 127.0.0.1:2063)
-  --cert PEM          TLS certificate for the --bind-node listener
-  --key PEM           TLS key for the --bind-node listener
+  --cert PEM          TLS certificate for the --bind-node listener;
+                      repeat to serve one certificate per key type,
+                      e.g. ML-DSA-87 next to ECDSA, nodes get the one
+                      they can verify
+  --key PEM           TLS key for the --bind-node listener, one per
+                      --cert: the n-th --key belongs to the n-th --cert
   --insecure          nodes just assert their id, with no signature
 
 This command is EXPERIMENTAL.
@@ -42,25 +46,26 @@ This command is EXPERIMENTAL.
 struct Args {
     bind_node: String,
     bind_caller: String,
-    tls: Option<varlink_http_bridge::tls::Acceptor>,
+    /// The certificates of the node listener, empty for plain ws://.
+    certs: Vec<varlink_http_bridge::tls::ServerCert>,
 }
 
-fn parse_args() -> Result<Args> {
+/// Parses the command line in `parser`.
+fn parse_args(mut parser: lexopt::Parser) -> Result<Args> {
     use lexopt::prelude::*;
 
     let mut bind_node = DEFAULT_BIND_NODE.to_string();
     let mut bind_caller = DEFAULT_BIND_CALLER.to_string();
-    let mut cert = None;
-    let mut key = None;
+    let mut certs = Vec::new();
+    let mut keys = Vec::new();
     let mut insecure = false;
 
-    let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
         match arg {
             Long("bind-node") => bind_node = parser.value()?.string()?,
             Long("bind-caller") => bind_caller = parser.value()?.string()?,
-            Long("cert") => cert = Some(parser.value()?.string()?),
-            Long("key") => key = Some(parser.value()?.string()?),
+            Long("cert") => certs.push(parser.value()?.string()?),
+            Long("key") => keys.push(parser.value()?.string()?),
             Long("insecure") => insecure = true,
             Short('h') | Long("help") => {
                 print!("{USAGE}");
@@ -78,32 +83,32 @@ fn parse_args() -> Result<Args> {
     }
     warn!("running with --insecure: anyone reaching {bind_node} can claim any node id");
 
-    let tls = match (cert, key) {
-        (Some(cert), Some(key)) => Some(varlink_http_bridge::tls::Acceptor::new(
-            &[varlink_http_bridge::tls::ServerCert {
-                cert: cert.into(),
-                key: key.into(),
-            }],
-            false,
-        )?),
-        (None, None) if insecure => {
-            warn!("no --cert/--key: nodes connect over plain ws://");
-            None
+    let certs = varlink_http_bridge::cert_flags::pair(certs, keys)?;
+    if certs.is_empty() {
+        if !insecure {
+            bail!("--cert and --key are required, or --insecure for plain ws://");
         }
-        (None, None) => bail!("--cert and --key are required, or --insecure for plain ws://"),
-        _ => bail!("--cert and --key must be given together"),
-    };
+        warn!("no --cert/--key: nodes connect over plain ws://");
+    }
     Ok(Args {
         bind_node,
         bind_caller,
-        tls,
+        certs,
     })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let args = parse_args()?;
+    let args = parse_args(lexopt::Parser::from_env())?;
+    let tls = if args.certs.is_empty() {
+        None
+    } else {
+        Some(varlink_http_bridge::tls::Acceptor::new(
+            &args.certs,
+            /* require_client_cert= */ false,
+        )?)
+    };
     warn!("varlink-relayd is EXPERIMENTAL and subject to change without advance notice");
 
     let node_listener = varlink_http_bridge::mptcp::bind(&args.bind_node)
@@ -124,7 +129,7 @@ async fn main() -> Result<()> {
 
     let nodes = Arc::new(Nodes::default());
     tokio::try_join!(
-        node::serve(node_listener, args.tls, Arc::clone(&nodes)),
+        node::serve(node_listener, tls, Arc::clone(&nodes)),
         caller::serve(caller_listener, nodes),
     )?;
     Ok(())

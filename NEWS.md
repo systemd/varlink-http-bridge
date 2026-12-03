@@ -20,12 +20,19 @@ Release notes for operators and users of the clients, newest first.
 * `--cert=` and `--key=` of `varlink-httpd` now have to be given together
   and replace all certificate credentials.
 
+* A repeated `--cert` or `--key` of `varlink-httpd` and `varlink-relayd`
+  now adds a certificate instead of replacing the earlier one.
+
 * `varlink-httpd` no longer reads the `varlink-httpd.tls.certificate` and
   `varlink-httpd.tls.key` credentials. Rename them to
   `varlink-httpd.tls.certificate.<name>` and `varlink-httpd.tls.key.<name>`.
   A credentials directory that cannot be listed now stops startup.
 
 ### Other changes
+
+* `varlink-httpd` and `varlink-relayd` accept several `--cert`/`--key`
+  pairs and show each client the certificate it can verify. Only one
+  certificate per key type is allowed, and all ECDSA curves are one type.
 
 * `varlink-httpd` serves each `varlink-httpd.tls.certificate.<name>`
   credential with the `varlink-httpd.tls.key.<name>` of the same name.

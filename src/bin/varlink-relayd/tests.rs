@@ -367,3 +367,32 @@ async fn hung_streams_do_not_starve_other_callers() {
     echo.expect("hung streams must not block a healthy caller");
     assert_eq!(got, ping);
 }
+
+#[test]
+fn repeated_cert_and_key_flags_are_paired_in_order() {
+    use varlink_http_bridge::tls::ServerCert;
+
+    let args = crate::parse_args(lexopt::Parser::from_args([
+        "--insecure",
+        "--cert",
+        "mldsa.pem",
+        "--cert=ecdsa.pem",
+        "--key",
+        "mldsa-key.pem",
+        "--key=ecdsa-key.pem",
+    ]))
+    .unwrap();
+    assert_eq!(
+        args.certs,
+        [
+            ServerCert {
+                cert: "mldsa.pem".into(),
+                key: "mldsa-key.pem".into(),
+            },
+            ServerCert {
+                cert: "ecdsa.pem".into(),
+                key: "ecdsa-key.pem".into(),
+            },
+        ]
+    );
+}
