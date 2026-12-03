@@ -1346,8 +1346,13 @@ async fn test_mtls_accepts_client_cert_and_rejects_without() {
 fn test_mtls_watches_trust_credential_before_it_exists() {
     let pki = make_test_pki();
     let creds_dir = tempfile::tempdir().unwrap();
-    std::fs::copy(&pki.server_cert_path, creds_dir.path().join("cert")).unwrap();
-    std::fs::copy(&pki.server_key_path, creds_dir.path().join("key")).unwrap();
+    let cred = |id: &str| creds_dir.path().join(id);
+    std::fs::copy(
+        &pki.server_cert_path,
+        cred("varlink-httpd.tls.certificate.server"),
+    )
+    .unwrap();
+    std::fs::copy(&pki.server_key_path, cred("varlink-httpd.tls.key.server")).unwrap();
 
     let tls = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), true).unwrap();
 
@@ -1513,10 +1518,14 @@ async fn test_mtls_without_ca_rejects_every_client() {
 async fn test_tls_credentials_directory_fallback() {
     let pki = make_test_pki();
 
-    // Set up a fake credentials directory with the well-known file names
     let creds_dir = tempfile::tempdir().unwrap();
-    std::fs::copy(&pki.server_cert_path, creds_dir.path().join("cert")).unwrap();
-    std::fs::copy(&pki.server_key_path, creds_dir.path().join("key")).unwrap();
+    let cred = |id: &str| creds_dir.path().join(id);
+    std::fs::copy(
+        &pki.server_cert_path,
+        cred("varlink-httpd.tls.certificate.server"),
+    )
+    .unwrap();
+    std::fs::copy(&pki.server_key_path, cred("varlink-httpd.tls.key.server")).unwrap();
 
     // No CLI flags; resolve_tls_config should pick up creds from the directory
     let tls = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), false)
@@ -1638,6 +1647,218 @@ fn test_tls_half_configured_is_rejected() {
             "unexpected error: {err:#}"
         );
     }
+}
+
+/// Writes a self-signed certificate made by `openssl req` with `key_args`
+/// to `<name>.pem` in `dir`, and its key to `<name>-key.pem`.
+fn self_signed_with_openssl(
+    dir: &std::path::Path,
+    name: &str,
+    key_args: &[&str],
+) -> tls::ServerCert {
+    let pair = tls::ServerCert {
+        cert: dir.join(format!("{name}.pem")),
+        key: dir.join(format!("{name}-key.pem")),
+    };
+    let mut args = vec![
+        "req",
+        "-x509",
+        "-nodes",
+        "-subj",
+        "/CN=localhost",
+        "-days",
+        "1",
+    ];
+    args.extend(["-keyout", pair.key.to_str().unwrap()]);
+    args.extend(["-out", pair.cert.to_str().unwrap()]);
+    args.extend(key_args);
+    let out = std::process::Command::new("openssl")
+        .args(&args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "openssl {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    pair
+}
+
+/// `openssl req` arguments for an ECDSA P-384 key.
+const P384: &[&str] = &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384"];
+/// `openssl req` arguments for an ECDSA P-256 key.
+const P256: &[&str] = &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"];
+
+#[test_with::executable(openssl)]
+#[test]
+fn test_tls_flags_replace_the_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = self_signed_with_openssl(dir.path(), "p384", P384);
+    let creds_dir = tempfile::tempdir().unwrap();
+    for name in [
+        "varlink-httpd.tls.certificate.a",
+        "varlink-httpd.tls.key.a",
+        "varlink-httpd.tls.certificate.unpaired",
+    ] {
+        std::fs::write(creds_dir.path().join(name), b"not PEM").unwrap();
+    }
+
+    resolve_tls_config(
+        Some(pair.cert.to_str().unwrap().to_string()),
+        Some(pair.key.to_str().unwrap().to_string()),
+        None,
+        Some(&creds(&creds_dir)),
+        false,
+    )
+    .expect("the certificate on the command line must be used");
+}
+
+/// `openssl req` arguments for an RSA key.
+const RSA: &[&str] = &["-newkey", "rsa:2048"];
+
+/// Writes a self-signed certificate made with `key_args` to the credential
+/// `cert` in `creds_dir`, and its key to the credential `key`.
+fn credential_pair(
+    creds_dir: &std::path::Path,
+    cert: &str,
+    key: &str,
+    key_args: &[&str],
+) -> tls::ServerCert {
+    let scratch = tempfile::tempdir().unwrap();
+    let generated = self_signed_with_openssl(scratch.path(), "pair", key_args);
+    let pair = tls::ServerCert {
+        cert: creds_dir.join(cert),
+        key: creds_dir.join(key),
+    };
+    std::fs::rename(generated.cert, &pair.cert).unwrap();
+    std::fs::rename(generated.key, &pair.key).unwrap();
+    pair
+}
+
+#[test_with::executable(openssl)]
+#[test]
+fn test_tls_named_credentials_are_paired_in_order() {
+    let creds_dir = tempfile::tempdir().unwrap();
+    let dir = creds_dir.path();
+    let b = credential_pair(
+        dir,
+        "varlink-httpd.tls.certificate.b",
+        "varlink-httpd.tls.key.b",
+        P384,
+    );
+    let a = credential_pair(
+        dir,
+        "varlink-httpd.tls.certificate.a",
+        "varlink-httpd.tls.key.a",
+        RSA,
+    );
+    // no name after the prefix, so not a named credential
+    std::fs::write(dir.join("varlink-httpd.tls.certificate"), b"not PEM").unwrap();
+
+    assert_eq!(crate::credential_certs(&creds(dir)).unwrap(), [a, b]);
+    resolve_tls_config(None, None, None, Some(&creds(dir)), false)
+        .expect("the named credentials must be served");
+}
+
+#[test]
+fn test_tls_unpaired_named_credentials_are_rejected() {
+    let unpaired = "unpaired certificate credentials";
+    let why = "(missing from the credstore, or it could not be decrypted)";
+    for (present, expected) in [
+        (
+            &["varlink-httpd.tls.certificate.mldsa87"][..],
+            format!(
+                "{unpaired}: varlink-httpd.tls.certificate.mldsa87 has no key, \
+                 varlink-httpd.tls.key.mldsa87 was not passed to the service {why}"
+            ),
+        ),
+        (
+            &["varlink-httpd.tls.key.mldsa87"],
+            format!(
+                "{unpaired}: varlink-httpd.tls.key.mldsa87 has no certificate, \
+                 varlink-httpd.tls.certificate.mldsa87 was not passed to the service {why}"
+            ),
+        ),
+        (
+            &[
+                "varlink-httpd.tls.key.mldsa87",
+                "varlink-httpd.tls.certificate.ed25519",
+            ],
+            format!(
+                "{unpaired}: varlink-httpd.tls.certificate.ed25519 has no key, \
+                 varlink-httpd.tls.key.ed25519 was not passed to the service\
+                 ; varlink-httpd.tls.key.mldsa87 has no certificate, \
+                 varlink-httpd.tls.certificate.mldsa87 was not passed to the service {why}"
+            ),
+        ),
+    ] {
+        let creds_dir = tempfile::tempdir().unwrap();
+        // complete pairs do not make up for the unpaired ones
+        for name in [
+            "varlink-httpd.tls.certificate.p384",
+            "varlink-httpd.tls.key.p384",
+        ]
+        .iter()
+        .chain(present)
+        {
+            std::fs::write(creds_dir.path().join(name), b"").unwrap();
+        }
+        let Err(err) = resolve_tls_config(None, None, None, Some(&creds(&creds_dir)), false) else {
+            panic!("{present:?} must be refused");
+        };
+        assert_eq!(format!("{err:#}"), expected);
+    }
+}
+
+#[test]
+fn test_tls_unlistable_credentials_directory_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("credentials");
+    std::fs::write(&not_a_dir, b"").unwrap();
+
+    let Err(err) = resolve_tls_config(None, None, None, Some(&creds(&not_a_dir)), false) else {
+        panic!("a credentials directory that is a file must be refused");
+    };
+    assert_eq!(
+        err.to_string(),
+        format!("listing the credentials in {}", not_a_dir.display())
+    );
+}
+
+#[test_with::executable(openssl)]
+#[test]
+fn test_tls_named_credentials_of_the_same_key_type_are_rejected() {
+    let creds_dir = tempfile::tempdir().unwrap();
+    let dir = creds_dir.path();
+    let p384 = credential_pair(
+        dir,
+        "varlink-httpd.tls.certificate.p384",
+        "varlink-httpd.tls.key.p384",
+        P384,
+    );
+    let p256 = credential_pair(
+        dir,
+        "varlink-httpd.tls.certificate.p256",
+        "varlink-httpd.tls.key.p256",
+        P256,
+    );
+
+    let Err(err) = resolve_tls_config(None, None, None, Some(&creds(dir)), false) else {
+        panic!("P-384 and P-256 credentials must be refused");
+    };
+    let messages: Vec<String> = err.chain().take(2).map(ToString::to_string).collect();
+    assert_eq!(
+        messages,
+        [
+            "loading the certificate credentials".to_string(),
+            format!(
+                "certificates {} and {} have keys of the same type, \
+                 and only one certificate per key type can be served",
+                p256.cert.display(),
+                p384.cert.display()
+            ),
+        ]
+    );
 }
 
 #[test_with::executable(openssl)]
@@ -1904,8 +2125,8 @@ fn cli_looking_up_credentials(
 fn creds_dir_with_everything() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for name in [
-        "cert",
-        "key",
+        "varlink-httpd.tls.certificate.example",
+        "varlink-httpd.tls.key.example",
         "trust",
         "ssh.authorized_keys.root",
         "varlink-httpd.ssh.authorized-keys.example",
@@ -1954,8 +2175,8 @@ fn test_unread_credentials_reports_tls_material_hidden_by_explicit_paths() {
         crate::unread_credentials_warning(&creds(&dir), &cli),
         Some(format!(
             "credential(s) present but unused by this configuration: \
-             cert (an explicit path takes priority)\
-             ; key (an explicit path takes priority)\
+             varlink-httpd.tls.certificate.example (an explicit path takes priority)\
+             ; varlink-httpd.tls.key.example (an explicit path takes priority)\
              ; trust (an explicit path takes priority){AND_SSH_KEYS}"
         ))
     );
@@ -1969,8 +2190,8 @@ fn test_unread_credentials_reports_tls_material_under_insecure() {
         unread_warning(dir.path(), true, false, &[AuthMechanism::None], None),
         Some(format!(
             "credential(s) present but unused by this configuration: \
-             cert (--insecure serves plain HTTP)\
-             ; key (--insecure serves plain HTTP)\
+             varlink-httpd.tls.certificate.example (--insecure serves plain HTTP)\
+             ; varlink-httpd.tls.key.example (--insecure serves plain HTTP)\
              ; trust (--insecure serves plain HTTP){AND_SSH_KEYS}"
         ))
     );
@@ -2067,26 +2288,37 @@ fn test_unread_credentials_ignores_absent_files() {
 /// the credstore and never reach the service, so the two lists must agree,
 /// down to the `ImportCredential=` spelling of the globs.
 #[test]
-fn test_unit_imports_every_mechanism_credential() {
+fn test_unit_imports_every_credential_the_service_reads() {
     let unit = include_str!("../../../data/varlink-httpd.service.in");
-    let imported: Vec<&str> = unit
+    // the names in $CREDENTIALS_DIRECTORY: `id:alias` imports as the alias,
+    // and `prefix*:alias` replaces the prefix with the alias
+    let imported: Vec<String> = unit
         .lines()
         .filter_map(|line| line.strip_prefix("ImportCredential="))
-        // `id:alias` imports under another name, the credstore id is what matters
-        .map(|value| value.split_once(':').map_or(value, |(id, _alias)| id))
+        .map(|value| match value.split_once(':') {
+            None => value.to_string(),
+            Some((id, alias)) if id.ends_with('*') => format!("{alias}*"),
+            Some((_id, alias)) => alias.to_string(),
+        })
         .collect();
 
     #[cfg(feature = "sshauth")]
     let ssh_credentials = crate::auth_ssh::SSH_AUTHORIZED_KEYS_CREDENTIALS;
     #[cfg(not(feature = "sshauth"))]
     let ssh_credentials: &[&str] = &[];
+    let tls_credentials = [
+        "trust",
+        crate::NAMED_CERT_CREDENTIALS,
+        crate::NAMED_KEY_CREDENTIALS,
+    ];
     let looked_for = crate::auth_api_key::API_KEY_CREDENTIALS
         .iter()
         .chain(ssh_credentials)
+        .chain(&tls_credentials)
         .copied();
     for pattern in looked_for {
         assert!(
-            imported.contains(&pattern),
+            imported.iter().any(|name| name == pattern),
             "{pattern} is read by the service but not imported by the unit"
         );
     }

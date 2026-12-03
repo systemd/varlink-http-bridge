@@ -609,11 +609,68 @@ fn load_tls_config(
     })
 }
 
+/// Certificate credentials, as an `ImportCredential=` glob.
+const NAMED_CERT_CREDENTIALS: &str = "varlink-httpd.tls.certificate.*";
+/// The keys of [`NAMED_CERT_CREDENTIALS`], paired by name.
+const NAMED_KEY_CREDENTIALS: &str = "varlink-httpd.tls.key.*";
+
+/// Returns the ids of the credentials in `creds` that match `glob`, a
+/// prefix with a trailing `*`, keyed by the part after the prefix.
+fn named_credentials(
+    creds: &CredentialsLoader,
+    glob: &str,
+) -> std::io::Result<std::collections::BTreeMap<String, String>> {
+    let prefix = glob.trim_end_matches('*');
+    let ids = creds.find_with(&[glob], str::to_string)?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| Some((id.strip_prefix(prefix)?.to_string(), id)))
+        .collect())
+}
+
+/// Returns the server certificates in `creds`, ordered by name.
+fn credential_certs(creds: &CredentialsLoader) -> anyhow::Result<Vec<tls::ServerCert>> {
+    let mut certs = Vec::new();
+    let list = |glob| {
+        named_credentials(creds, glob)
+            .with_context(|| format!("listing the credentials in {}", creds.dir().display()))
+    };
+    // systemd skips a credential it cannot decrypt with only a warning, so
+    // the missing partner may still be in the credstore
+    let not_passed = "was not passed to the service";
+    let mut keys = list(NAMED_KEY_CREDENTIALS)?;
+    let mut unpaired = std::collections::BTreeMap::new();
+    for (name, cert) in list(NAMED_CERT_CREDENTIALS)? {
+        if let Some(key) = keys.remove(&name) {
+            certs.push(tls::ServerCert {
+                cert: creds.expected_path(&cert),
+                key: creds.expected_path(&key),
+            });
+        } else {
+            let missing = format!("{}{name}", NAMED_KEY_CREDENTIALS.trim_end_matches('*'));
+            unpaired.insert(name, format!("{cert} has no key, {missing} {not_passed}"));
+        }
+    }
+    for (name, key) in keys {
+        let missing = format!("{}{name}", NAMED_CERT_CREDENTIALS.trim_end_matches('*'));
+        unpaired.insert(
+            name,
+            format!("{key} has no certificate, {missing} {not_passed}"),
+        );
+    }
+    if !unpaired.is_empty() {
+        bail!(
+            "unpaired certificate credentials: {} \
+             (missing from the credstore, or it could not be decrypted)",
+            unpaired.into_values().collect::<Vec<_>>().join("; ")
+        );
+    }
+    Ok(certs)
+}
+
 /// Resolve TLS configuration: explicit paths take priority, then systemd's
 /// $`CREDENTIALS_DIRECTORY` (see systemd.exec(5)), then self-signed
 /// certificates generated and persisted under the state directory.
-///
-/// Credential file names match the CLI flag names: cert, key, trust.
 fn resolve_tls_config(
     cli_cert: Option<String>,
     cli_key: Option<String>,
@@ -627,8 +684,6 @@ fn resolve_tls_config(
             .and_then(|p| p.to_str().map(String::from))
     };
 
-    let tls_cert = cli_cert.or_else(|| cred("cert"));
-    let tls_key = cli_key.or_else(|| cred("key"));
     // Fall back to where the credential will appear, not just where one
     // already is: with --require-mtls the CA may only show up on a later
     // `systemctl reload`, and a path we never learned cannot be watched.
@@ -636,30 +691,37 @@ fn resolve_tls_config(
         .or_else(|| cred("trust"))
         .or_else(|| creds.map(|c| c.expected_path("trust").to_string_lossy().into_owned()));
 
-    match (tls_cert.as_deref(), tls_key.as_deref()) {
-        (Some(cert), Some(key)) => load_tls_config(
-            &[tls::ServerCert {
-                cert: cert.into(),
-                key: key.into(),
-            }],
-            client_ca.as_deref(),
-            require_mtls,
-        ),
-        (None, None) => {
-            // TLS is not optional, generate a self-signed cert.
-            let dir = tls_cert::state_dir()?;
-            let certs = tls_cert::load_or_generate(&dir)?;
-            if require_mtls {
-                warn!(
-                    "The server certificate is self-signed while mTLS is enabled. \
-                     Clients verifying it against your CA will refuse to connect. \
-                     Pass --cert=/--key= issued by that CA, or have clients pin the keys above."
-                );
-            }
-            load_tls_config(&certs, client_ca.as_deref(), require_mtls)
+    match (cli_cert, cli_key) {
+        (Some(cert), Some(key)) => {
+            return load_tls_config(
+                &[tls::ServerCert {
+                    cert: cert.into(),
+                    key: key.into(),
+                }],
+                client_ca.as_deref(),
+                require_mtls,
+            );
         }
+        (None, None) => {}
         _ => bail!("--cert and --key must be specified together"),
     }
+    let certs = creds.map(credential_certs).transpose()?.unwrap_or_default();
+    if !certs.is_empty() {
+        // the acceptor names the files, which are named after the credentials
+        return load_tls_config(&certs, client_ca.as_deref(), require_mtls)
+            .context("loading the certificate credentials");
+    }
+    // TLS is not optional, generate a self-signed cert.
+    let dir = tls_cert::state_dir()?;
+    let certs = tls_cert::load_or_generate(&dir)?;
+    if require_mtls {
+        warn!(
+            "The server certificate is self-signed while mTLS is enabled. \
+             Clients verifying it against your CA will refuse to connect. \
+             Pass --cert=/--key= issued by that CA, or have clients pin the keys above."
+        );
+    }
+    load_tls_config(&certs, client_ca.as_deref(), require_mtls)
 }
 
 /// Carries the raw headers so each auth method extracts what it needs
@@ -1904,32 +1966,32 @@ fn parse_import_ssh_args(parser: &mut lexopt::Parser) -> anyhow::Result<Command>
 /// and why they aren't used so we can point at potential misconfiguration.
 fn unread_credentials_warning(creds: &CredentialsLoader, cli: &BridgeCli) -> Option<String> {
     let mut unread: Vec<String> = Vec::new();
+    // diagnostics only, so an unreadable directory lists nothing
+    let named_ids = |glob| {
+        named_credentials(creds, glob)
+            .unwrap_or_default()
+            .into_values()
+    };
+    let insecure = "--insecure serves plain HTTP";
 
-    for (name, read, why, explicit) in [
-        (
-            "cert",
-            !cli.insecure,
-            "--insecure serves plain HTTP",
-            cli.cert.is_some(),
-        ),
-        (
-            "key",
-            !cli.insecure,
-            "--insecure serves plain HTTP",
-            cli.key.is_some(),
-        ),
-        (
-            "trust",
-            cli.require_mtls,
-            if cli.insecure {
-                "--insecure serves plain HTTP"
-            } else {
-                "pass --require-mtls to enable mTLS"
-            },
-            cli.trust.is_some(),
-        ),
-    ] {
-        if creds.path(name).is_none() {
+    // certificates on the command line replace all certificate credentials
+    let mut tls_credentials: Vec<_> = named_ids(NAMED_CERT_CREDENTIALS)
+        .chain(named_ids(NAMED_KEY_CREDENTIALS))
+        .map(|id| (id, !cli.insecure, insecure, cli.cert.is_some()))
+        .collect();
+    tls_credentials.push((
+        "trust".to_string(),
+        cli.require_mtls,
+        if cli.insecure {
+            insecure
+        } else {
+            "pass --require-mtls to enable mTLS"
+        },
+        cli.trust.is_some(),
+    ));
+
+    for (name, read, why, explicit) in tls_credentials {
+        if creds.path(&name).is_none() {
             continue;
         }
         let why = if !read {

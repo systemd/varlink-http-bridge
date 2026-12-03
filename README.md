@@ -378,18 +378,24 @@ the server until that line is replaced or deleted.
 #### systemd credentials
 
 When running as a systemd service, the bridge discovers TLS material
-from `$CREDENTIALS_DIRECTORY` (see `systemd.exec(5)`).  The credential
-file names match the CLI flag names: `cert`, `key`, `trust`.
-
-The shipped unit file (`varlink-httpd.service`) uses `ImportCredential=`
-to import well-known credential names from the credstore and rename
-them to the short names the service expects.  To provision TLS:
+from `$CREDENTIALS_DIRECTORY` (see `systemd.exec(5)`). The shipped unit
+file (`varlink-httpd.service`) imports it from the credstore with
+`ImportCredential=`. Each certificate `varlink-httpd.tls.certificate.<name>`
+goes with the key `varlink-httpd.tls.key.<name>`, and
+`varlink-httpd.tls.trust` is the CA for client certificates. For an
+ML-DSA-87 certificate next to an ECDSA P-384 one:
 
 ```console
-# cp server.pem     /etc/credstore/varlink-httpd.tls.certificate
-# systemd-creds encrypt server-key.pem /etc/credstore.encrypted/varlink-httpd.tls.key
-# cp ca.pem         /etc/credstore/varlink-httpd.tls.trust
+# cp server-mldsa87.pem /etc/credstore/varlink-httpd.tls.certificate.mldsa87
+# systemd-creds encrypt server-mldsa87-key.pem /etc/credstore.encrypted/varlink-httpd.tls.key.mldsa87
+# cp server-p384.pem    /etc/credstore/varlink-httpd.tls.certificate.p384
+# systemd-creds encrypt server-p384-key.pem /etc/credstore.encrypted/varlink-httpd.tls.key.p384
+# cp ca.pem             /etc/credstore/varlink-httpd.tls.trust
 ```
+
+The bridge serves every pair and refuses to start on a certificate
+without its key or a key without its certificate. The keys have to be of
+different types.
 
 The `trust` credential only takes effect together with `--require-mtls`,
 so add it to the unit with a drop-in:
@@ -400,7 +406,8 @@ ExecStart=
 ExecStart=/usr/bin/varlink-httpd --auth=ssh --require-mtls
 ```
 
-Explicit CLI flags take priority over credentials.
+Explicit CLI flags take priority over credentials: certificates given
+with `--cert=`/`--key=` replace all certificate credentials.
 
 The CA is re-read when it changes (checked on each handshake), so a
 rotated CA, or one that only appears on a later `systemctl reload`,
@@ -409,8 +416,8 @@ rather than falling back to accepting them. As with SSH keys, systemd
 refreshes credentials on reload only with systemd >= 260
 (`RefreshOnReload=`); on older versions a restart is needed.
 
-The server's own certificate and key are read once at start, so
-replacing those does still require a restart.
+The server's own certificates and keys are read once at start, so
+replacing or adding those does still require a restart.
 
 #### Client (varlinkctl-http)
 

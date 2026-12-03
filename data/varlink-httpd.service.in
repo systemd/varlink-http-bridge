@@ -45,11 +45,12 @@ MemoryDenyWriteExecute=yes
 LockPersonality=yes
 NoNewPrivileges=yes
 
-# TLS credentials: well-known names from the credstore, renamed to the
-# short names the service expects in $CREDENTIALS_DIRECTORY.
+# TLS credentials from the credstore: each certificate is paired with the key
+# of the same name, and the client CA is renamed to the short name the service
+# expects in $CREDENTIALS_DIRECTORY.
 # Place certs in /etc/credstore/ and keys in /etc/credstore.encrypted/.
-ImportCredential=varlink-httpd.tls.certificate:cert
-ImportCredential=varlink-httpd.tls.key:key
+ImportCredential=varlink-httpd.tls.certificate.*
+ImportCredential=varlink-httpd.tls.key.*
 ImportCredential=varlink-httpd.tls.trust:trust
 
 # SSH authorized keys (see systemd.system-credentials(7))
