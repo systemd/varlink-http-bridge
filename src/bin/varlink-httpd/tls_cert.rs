@@ -4,13 +4,15 @@
 //!
 //! TLS is mandatory for TCP listeners, so an operator who provides no
 //! `--cert`/`--key` (or no `cert`/`key` credential) still needs
-//! one. Rather than refusing to start, the bridge generates a
-//! long-lived self-signed certificate on first run and persists it
-//! alongside its key, mirroring how `sshd` treats host keys.
+//! one. Rather than refusing to start, the bridge generates long-lived
+//! self-signed certificates on first run and persists them alongside
+//! their keys, mirroring how `sshd` treats host keys: one with an
+//! ML-DSA-87 key if built against OpenSSL 3.5 or newer, and one with a
+//! P-384 key for clients without ML-DSA.
 //!
-//! It chains to nothing, so clients must pin it. The pin covers the public
-//! key, not the certificate, so regenerating the certificate from the same
-//! key keeps every existing pin valid.
+//! They chain to nothing, so clients must pin them. The pin covers the
+//! public key, not the certificate, so regenerating a certificate from the
+//! same key keeps every existing pin valid.
 
 use anyhow::{Context, bail};
 use openssl::asn1::Asn1Time;
@@ -18,6 +20,8 @@ use openssl::bn::{BigNum, MsbOption};
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
+#[cfg(ossl350)]
+use openssl::pkey::KeyType;
 use openssl::pkey::{PKey, Private};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
@@ -35,6 +39,9 @@ const VALIDITY_DAYS: u32 = 3650;
 /// The key algorithm of a generated certificate.
 #[derive(Debug, Clone, Copy)]
 enum KeyAlgorithm {
+    /// ML-DSA-87, the certificate signed with ML-DSA-87 as well.
+    #[cfg(ossl350)]
+    MlDsa87,
     /// ECDSA on P-384, the certificate signed with SHA-384.
     P384,
 }
@@ -42,11 +49,17 @@ enum KeyAlgorithm {
 impl KeyAlgorithm {
     /// The algorithms to generate certificates for, in the order their pins
     /// are printed.
-    const GENERATED: &[Self] = &[Self::P384];
+    const GENERATED: &[Self] = &[
+        #[cfg(ossl350)]
+        Self::MlDsa87,
+        Self::P384,
+    ];
 
     /// Returns the certificate and key files of this algorithm in `dir`.
     fn paths(self, dir: &Path) -> tls::ServerCert {
         let (cert, key) = match self {
+            #[cfg(ossl350)]
+            Self::MlDsa87 => ("server-cert-mldsa87.pem", "server-key-mldsa87.pem"),
             Self::P384 => ("server-cert-p384.pem", "server-key-p384.pem"),
         };
         tls::ServerCert {
@@ -58,6 +71,14 @@ impl KeyAlgorithm {
     /// Generates a new private key of this algorithm.
     fn generate_key(self) -> anyhow::Result<PKey<Private>> {
         match self {
+            // rust-openssl generates ML-DSA keys only from a seed
+            #[cfg(ossl350)]
+            Self::MlDsa87 => {
+                let mut seed = [0; 32];
+                openssl::rand::rand_bytes(&mut seed).context("generating ML-DSA-87 seed")?;
+                PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &seed)
+                    .context("generating ML-DSA-87 key, which needs OpenSSL 3.5 or newer")
+            }
             // ECDSA rather than Ed25519: the certificate has to be accepted
             // by whatever HTTP client a user reaches for, and ECDSA support
             // is universal where Ed25519 certificate support still is not.
@@ -73,8 +94,23 @@ impl KeyAlgorithm {
     /// Returns the digest to sign a certificate of this algorithm with.
     fn digest(self) -> MessageDigest {
         match self {
+            // Certificates use pure ML-DSA, which takes no digest:
+            // https://www.rfc-editor.org/rfc/rfc9881#section-8.3
+            #[cfg(ossl350)]
+            Self::MlDsa87 => MessageDigest::null(),
             Self::P384 => MessageDigest::sha384(),
         }
+    }
+}
+
+/// The name of the algorithm, as printed.
+impl std::fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            #[cfg(ossl350)]
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::P384 => "P-384",
+        })
     }
 }
 
@@ -127,7 +163,8 @@ fn build_self_signed(
     builder.set_serial_number(&serial)?;
 
     builder.append_extension(BasicConstraints::new().critical().build()?)?;
-    // The key only signs TLS 1.3 handshakes, so no keyEncipherment.
+    // Only digitalSignature: TLS 1.3 needs nothing else, and RFC 9881
+    // section 5 forbids the encipherment usages for ML-DSA.
     builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
     builder.append_extension(ExtendedKeyUsage::new().server_auth().build()?)?;
 
@@ -181,10 +218,16 @@ fn write_private(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> 
 /// Loads the self-signed certificates persisted in `dir`, generating any
 /// that are absent, and prints their pins.
 pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<Vec<tls::ServerCert>> {
+    #[cfg(not(ossl350))]
+    eprintln!(
+        "TLS: built without ML-DSA (OpenSSL older than 3.5 at build time), \
+         serving the P-384 certificate only"
+    );
     let mut certs = Vec::with_capacity(KeyAlgorithm::GENERATED.len());
     for &algorithm in KeyAlgorithm::GENERATED {
-        let pair = load_or_generate_pair(dir, algorithm)?;
-        print_pin(&pair.cert)?;
+        let context = || format!("setting up the self-signed {algorithm} certificate");
+        let pair = load_or_generate_pair(dir, algorithm).with_context(context)?;
+        eprintln!("{}", pin_line(algorithm, &pair.cert).with_context(context)?);
         certs.push(pair);
     }
     Ok(certs)
@@ -236,10 +279,10 @@ fn load_or_generate_pair(dir: &Path, algorithm: KeyAlgorithm) -> anyhow::Result<
     Ok(pair)
 }
 
-/// Announce the pin clients must verify the server against: what
-/// `varlinkctl-http` records in `known-hosts`, and what curl takes via
-/// `--pinnedpubkey`.
-fn print_pin(cert_path: &Path) -> anyhow::Result<()> {
+/// Returns the line announcing the pin of the `algorithm` certificate at
+/// `cert_path`: what `varlinkctl-http` records in `known-hosts`, and what
+/// curl takes via `--pinnedpubkey`.
+fn pin_line(algorithm: KeyAlgorithm, cert_path: &Path) -> anyhow::Result<String> {
     let pem =
         std::fs::read(cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
     let certs = tls::Certificate::from_pem_bundle(&pem)
@@ -248,8 +291,9 @@ fn print_pin(cert_path: &Path) -> anyhow::Result<()> {
         .first()
         .with_context(|| format!("no PEM certificate found in {}", cert_path.display()))?;
     let pin = cert.public_key_pin()?;
-    eprintln!("TLS: using self-signed certificate, pin clients to sha256//{pin}");
-    Ok(())
+    Ok(format!(
+        "TLS: using self-signed {algorithm} certificate, pin clients to sha256//{pin}"
+    ))
 }
 
 #[cfg(test)]
@@ -264,6 +308,12 @@ mod tests {
         X509::from_pem(&std::fs::read(path).unwrap()).unwrap()
     }
 
+    fn pin_of_cert(cert: &X509) -> String {
+        tls::Certificate::from_pem_bundle(&cert.to_pem().unwrap()).unwrap()[0]
+            .public_key_pin()
+            .unwrap()
+    }
+
     /// Returns the value of extension `name` in `openssl x509 -text` form.
     fn extension(cert: &X509, name: &str) -> Option<String> {
         // the text form shows whether the extension is critical, which
@@ -272,6 +322,50 @@ mod tests {
         let mut lines = text.lines().map(str::trim);
         lines.find(|line| *line == name)?;
         lines.next().map(String::from)
+    }
+
+    /// Returns the certificate `acceptor` shows a client offering the
+    /// signature algorithms `sigalgs`, or OpenSSL's default ones.
+    async fn served_certificate(acceptor: &tls::Acceptor, sigalgs: Option<&str>) -> X509 {
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use std::io::Read as _;
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let theirs = tokio::net::UnixStream::from_std(theirs).unwrap();
+        let acceptor = acceptor.clone();
+        let server = tokio::spawn(async move { acceptor.accept(None, theirs).await.map(drop) });
+
+        let sigalgs = sigalgs.map(String::from);
+        let cert = tokio::task::spawn_blocking(move || {
+            let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+            connector.set_verify(SslVerifyMode::NONE);
+            if let Some(sigalgs) = &sigalgs {
+                connector.set_sigalgs_list(sigalgs).unwrap();
+            }
+            let mut tls = connector
+                .build()
+                .configure()
+                .unwrap()
+                .verify_hostname(false)
+                .connect("localhost", ours)
+                .unwrap_or_else(|e| panic!("handshake offering {sigalgs:?} failed: {e}"));
+            let cert = tls
+                .ssl()
+                .peer_certificate()
+                .expect("the server presented no certificate");
+            // read until the server hangs up, so it can send its session
+            // tickets to an open socket
+            let _ = tls.read(&mut [0u8; 1]);
+            cert
+        })
+        .await
+        .unwrap();
+        server
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("server side of the handshake failed: {e:#}"));
+        cert
     }
 
     #[test]
@@ -301,7 +395,96 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["server-cert-p384.pem", "server-key-p384.pem"]);
+        assert_eq!(
+            names,
+            [
+                #[cfg(ossl350)]
+                "server-cert-mldsa87.pem",
+                "server-cert-p384.pem",
+                #[cfg(ossl350)]
+                "server-key-mldsa87.pem",
+                "server-key-p384.pem",
+            ]
+        );
+    }
+
+    /// Returns the pin in `line`, which must be the one printed for `label`.
+    fn printed_pin(line: &str, label: &str) -> String {
+        let prefix = format!("TLS: using self-signed {label} certificate, pin clients to sha256//");
+        line.strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("expected the {label} pin, got: {line}"))
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn clients_are_shown_the_certificate_whose_pin_is_printed_for_them() {
+        let dir = tmpdir();
+        let certs = load_or_generate(dir.path()).unwrap();
+        #[cfg(ossl350)]
+        assert_eq!(
+            certs,
+            [
+                KeyAlgorithm::MlDsa87.paths(dir.path()),
+                KeyAlgorithm::P384.paths(dir.path()),
+            ],
+            "ML-DSA-87 must come first"
+        );
+        let acceptor = crate::load_tls_config(&certs, None, false)
+            .unwrap()
+            .acceptor;
+
+        for (sigalgs, algorithm, label) in [
+            #[cfg(ossl350)]
+            (None, KeyAlgorithm::MlDsa87, "ML-DSA-87"),
+            #[cfg(not(ossl350))]
+            (None, KeyAlgorithm::P384, "P-384"),
+            (
+                Some("ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512"),
+                KeyAlgorithm::P384,
+                "P-384",
+            ),
+        ] {
+            let line = pin_line(algorithm, &algorithm.paths(dir.path()).cert).unwrap();
+            let shown = pin_of_cert(&served_certificate(&acceptor, sigalgs).await);
+            assert_eq!(
+                shown,
+                printed_pin(&line, label),
+                "a client offering {sigalgs:?} is shown another key than printed for it: {line}"
+            );
+        }
+    }
+
+    #[cfg(ossl350)]
+    #[test]
+    fn mldsa87_key_and_pure_mldsa87_signature() {
+        let dir = tmpdir();
+        let pair = load_or_generate_pair(dir.path(), KeyAlgorithm::MlDsa87).unwrap();
+        let cert = read_cert(&pair.cert);
+        let key = cert.public_key().unwrap();
+
+        assert!(
+            key.is_a(KeyType::ML_DSA_87),
+            "key of {}",
+            pair.cert.display()
+        );
+        let id_ml_dsa_87 = openssl::asn1::Asn1Object::from_str("2.16.840.1.101.3.4.3.19").unwrap();
+        assert_eq!(
+            cert.signature_algorithm().object().nid(),
+            id_ml_dsa_87.nid(),
+            "signature algorithm of {}",
+            pair.cert.display()
+        );
+        assert!(
+            cert.verify(&key).unwrap(),
+            "self-signature of {}",
+            pair.cert.display()
+        );
+        assert_eq!(
+            extension(&cert, "X509v3 Key Usage: critical").as_deref(),
+            Some("Digital Signature"),
+            "key usage of {}",
+            pair.cert.display()
+        );
     }
 
     #[test]
@@ -330,6 +513,35 @@ mod tests {
             std::fs::read(&old_key).unwrap(),
             b"not a key",
             "the old key file was changed"
+        );
+    }
+
+    #[cfg(not(ossl350))]
+    #[test]
+    fn ignores_the_files_of_an_mldsa87_certificate() {
+        let dir = tmpdir();
+        let cert = dir.path().join("server-cert-mldsa87.pem");
+        let key = dir.path().join("server-key-mldsa87.pem");
+        // reading either of them would fail
+        std::fs::write(&cert, "not a certificate").unwrap();
+        std::fs::write(&key, "not a key").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let certs = load_or_generate(dir.path()).expect("loading failed next to the ML-DSA files");
+        assert_eq!(
+            certs,
+            [KeyAlgorithm::P384.paths(dir.path())],
+            "served certificates"
+        );
+        assert_eq!(
+            std::fs::read(&cert).unwrap(),
+            b"not a certificate",
+            "the ML-DSA certificate file was changed"
+        );
+        assert_eq!(
+            std::fs::read(&key).unwrap(),
+            b"not a key",
+            "the ML-DSA key file was changed"
         );
     }
 

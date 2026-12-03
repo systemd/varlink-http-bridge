@@ -2946,6 +2946,7 @@ dependencies = [
  "listenfd",
  "log",
  "openssl",
+ "openssl-sys",
  "regex-lite",
  "reqwest",
  "rustix",

@@ -67,6 +67,8 @@ socket2 = "0.6"
 # only for generating the self-signed certificate, everything else goes
 # through varlink_http_core::tls
 openssl = "0.10.81"
+# only for the OpenSSL version it was built against, see build.rs
+openssl-sys = "0.9.117"
 indoc = "2.0.7"
 ssh-key = { version = "0.6", optional = true }
 sshauth = { workspace = true, optional = true }
