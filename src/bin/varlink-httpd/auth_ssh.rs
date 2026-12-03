@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use log::{debug, info, warn};
-use ssh_key::{HashAlg, PublicKey};
+use ssh_key::{Fingerprint, HashAlg, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -130,16 +130,13 @@ impl KeyCache {
         fps.len()
     }
 
-    /// All keys across all tracked files, deduplicated by fingerprint
-    /// (a key listed in more than one file is returned once).
-    fn all_keys(&self) -> Vec<PublicKey> {
-        let mut by_fp: HashMap<&str, PublicKey> = HashMap::new();
-        for f in self.files.values() {
-            for (fp, key) in &f.keys {
-                by_fp.entry(fp.as_str()).or_insert_with(|| key.clone());
-            }
-        }
-        by_fp.into_values().collect()
+    /// Returns the key with `fingerprint` from whichever tracked file lists it.
+    fn lookup(&self, fingerprint: &Fingerprint) -> Option<PublicKey> {
+        // the files key their maps by this Display form, see parse_keys
+        let fingerprint = fingerprint.to_string();
+        self.files
+            .values()
+            .find_map(|f| f.keys.get(&fingerprint).cloned())
     }
 
     /// All unique fingerprints currently cached, across all tracked files.
@@ -445,14 +442,18 @@ impl Authenticator for SshKeyAuthenticator {
         let signed_parts =
             SignedParts::new(method, path, nonce, request.headers, tls_channel_binding);
 
-        // clone the keys to drop the authorized_keys.lock() ASAP and avoid it being
+        let fingerprint = unverified_token
+            .untrusted_fingerprint()
+            .context("token carries no key fingerprint")?;
+        // clone the key to drop the authorized_keys.lock() ASAP and avoid it being
         // held during the (slow) verify()
-        let authorized_keys: Vec<ssh_key::PublicKey> = {
+        let key = {
             let ak = self.authorized_keys.lock().unwrap();
-            ak.all_keys()
-        };
+            ak.lookup(&fingerprint)
+        }
+        .with_context(|| format!("unknown key fingerprint {fingerprint}"))?;
 
-        let verified = signed_parts.verify(&unverified_token, self.max_skew, &authorized_keys)?;
+        let verified = signed_parts.verify(&unverified_token, self.max_skew, &key)?;
 
         // good signature, check that nonce is unique
         self.nonces
