@@ -15,10 +15,11 @@
   so a deployment configured entirely through the credstore still needs a unit
   drop-in. Think about adding a way to configure this via credential, too.
 
-* Nothing bounds TLS handshakes. Every accepted connection is spawned into its
-  own task before anything authenticates it, and a peer that stalls mid-handshake
-  keeps that task, so an unauthenticated client can pin an unbounded number of
-  them. Wants a concurrency limit and a handshake timeout.
+* Nothing bounds the number of connections. Every accepted connection is
+  spawned into its own task before anything authenticates it, and while the
+  TLS handshake and the request headers are timed out now, an unauthenticated
+  client can still pin an unbounded number of tasks for that long. Wants a
+  concurrency limit.
 
 * The 401 body is the joined authenticator errors, so an unauthenticated caller
   learns which mechanisms are enabled and why each one rejected it. Return
