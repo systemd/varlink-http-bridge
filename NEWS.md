@@ -1,3 +1,13 @@
 # varlink-http-bridge news
 
 Release notes for operators and users of the clients, newest first.
+
+## Changes with 0.2.0
+
+### Incompatible changes
+
+* The self-signed certificate of `varlink-httpd` now has a P-384 key
+  instead of a P-256 one. Clients that pinned the old key, `varlinkctl-http`
+  in its `known-hosts` file, need the new pin that the server prints at
+  startup. On the server, the old `server-cert.pem` and `server-key.pem`
+  in the state directory (`/var/lib/varlink-httpd`) can be deleted.

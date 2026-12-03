@@ -35,19 +35,19 @@ const VALIDITY_DAYS: u32 = 3650;
 /// The key algorithm of a generated certificate.
 #[derive(Debug, Clone, Copy)]
 enum KeyAlgorithm {
-    /// ECDSA on P-256, the certificate signed with SHA-256.
-    P256,
+    /// ECDSA on P-384, the certificate signed with SHA-384.
+    P384,
 }
 
 impl KeyAlgorithm {
     /// The algorithms to generate certificates for, in the order their pins
     /// are printed.
-    const GENERATED: &[Self] = &[Self::P256];
+    const GENERATED: &[Self] = &[Self::P384];
 
     /// Returns the certificate and key files of this algorithm in `dir`.
     fn paths(self, dir: &Path) -> tls::ServerCert {
         let (cert, key) = match self {
-            Self::P256 => ("server-cert.pem", "server-key.pem"),
+            Self::P384 => ("server-cert-p384.pem", "server-key-p384.pem"),
         };
         tls::ServerCert {
             cert: dir.join(cert),
@@ -58,13 +58,13 @@ impl KeyAlgorithm {
     /// Generates a new private key of this algorithm.
     fn generate_key(self) -> anyhow::Result<PKey<Private>> {
         match self {
-            // P-256 rather than Ed25519: the certificate has to be accepted
+            // ECDSA rather than Ed25519: the certificate has to be accepted
             // by whatever HTTP client a user reaches for, and ECDSA support
             // is universal where Ed25519 certificate support still is not.
-            Self::P256 => {
-                let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)
-                    .context("selecting P-256 curve")?;
-                let ec = EcKey::generate(&group).context("generating P-256 key")?;
+            Self::P384 => {
+                let group =
+                    EcGroup::from_curve_name(Nid::SECP384R1).context("selecting P-384 curve")?;
+                let ec = EcKey::generate(&group).context("generating P-384 key")?;
                 PKey::from_ec_key(ec).context("wrapping EC key")
             }
         }
@@ -73,7 +73,7 @@ impl KeyAlgorithm {
     /// Returns the digest to sign a certificate of this algorithm with.
     fn digest(self) -> MessageDigest {
         match self {
-            Self::P256 => MessageDigest::sha256(),
+            Self::P384 => MessageDigest::sha384(),
         }
     }
 }
@@ -127,13 +127,8 @@ fn build_self_signed(
     builder.set_serial_number(&serial)?;
 
     builder.append_extension(BasicConstraints::new().critical().build()?)?;
-    builder.append_extension(
-        KeyUsage::new()
-            .critical()
-            .digital_signature()
-            .key_encipherment()
-            .build()?,
-    )?;
+    // The key only signs TLS 1.3 handshakes, so no keyEncipherment.
+    builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
     builder.append_extension(ExtendedKeyUsage::new().server_auth().build()?)?;
 
     let mut san = SubjectAlternativeName::new();
@@ -265,6 +260,20 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    fn read_cert(path: &Path) -> X509 {
+        X509::from_pem(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Returns the value of extension `name` in `openssl x509 -text` form.
+    fn extension(cert: &X509, name: &str) -> Option<String> {
+        // the text form shows whether the extension is critical, which
+        // `X509Ref::key_usage` does not
+        let text = String::from_utf8(cert.to_text().unwrap()).unwrap();
+        let mut lines = text.lines().map(str::trim);
+        lines.find(|line| *line == name)?;
+        lines.next().map(String::from)
+    }
+
     #[test]
     fn generates_a_usable_set_on_first_run() {
         let dir = tmpdir();
@@ -292,7 +301,83 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["server-cert.pem", "server-key.pem"]);
+        assert_eq!(names, ["server-cert-p384.pem", "server-key-p384.pem"]);
+    }
+
+    #[test]
+    fn ignores_the_files_of_the_former_p256_certificate() {
+        let dir = tmpdir();
+        let old_cert = dir.path().join("server-cert.pem");
+        let old_key = dir.path().join("server-key.pem");
+        // reading either of them would fail
+        std::fs::write(&old_cert, "not a certificate").unwrap();
+        std::fs::write(&old_key, "not a key").unwrap();
+        std::fs::set_permissions(&old_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let certs = load_or_generate(dir.path()).expect("loading failed next to the old files");
+        for pair in &certs {
+            assert!(
+                pair.cert != old_cert && pair.key != old_key,
+                "an old file is among the served ones: {pair:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&old_cert).unwrap(),
+            b"not a certificate",
+            "the old certificate file was changed"
+        );
+        assert_eq!(
+            std::fs::read(&old_key).unwrap(),
+            b"not a key",
+            "the old key file was changed"
+        );
+    }
+
+    #[test]
+    fn p384_key_and_sha384_signature() {
+        let dir = tmpdir();
+        let pair = load_or_generate_pair(dir.path(), KeyAlgorithm::P384).unwrap();
+        let cert = read_cert(&pair.cert);
+
+        let curve = cert
+            .public_key()
+            .unwrap()
+            .ec_key()
+            .unwrap()
+            .group()
+            .curve_name();
+        assert_eq!(
+            curve,
+            Some(Nid::SECP384R1),
+            "curve of {}",
+            pair.cert.display()
+        );
+        assert_eq!(
+            cert.signature_algorithm().object().nid(),
+            Nid::ECDSA_WITH_SHA384,
+            "signature algorithm of {}",
+            pair.cert.display()
+        );
+    }
+
+    #[test]
+    fn certs_are_for_signing_server_handshakes_only() {
+        let dir = tmpdir();
+        for pair in load_or_generate(dir.path()).unwrap() {
+            let cert = read_cert(&pair.cert);
+            assert_eq!(
+                extension(&cert, "X509v3 Key Usage: critical").as_deref(),
+                Some("Digital Signature"),
+                "key usage of {}",
+                pair.cert.display()
+            );
+            assert_eq!(
+                extension(&cert, "X509v3 Extended Key Usage:").as_deref(),
+                Some("TLS Web Server Authentication"),
+                "extended key usage of {}",
+                pair.cert.display()
+            );
+        }
     }
 
     #[test]
@@ -381,7 +466,7 @@ mod tests {
     fn certs_carry_the_loopback_sans() {
         let dir = tmpdir();
         for pair in load_or_generate(dir.path()).unwrap() {
-            let cert = X509::from_pem(&std::fs::read(&pair.cert).unwrap()).unwrap();
+            let cert = read_cert(&pair.cert);
             let san = cert.subject_alt_names().expect("cert must carry SANs");
             let dns: Vec<String> = san
                 .iter()
