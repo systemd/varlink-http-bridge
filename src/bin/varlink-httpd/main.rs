@@ -610,8 +610,8 @@ fn load_tls_config(
 }
 
 /// Resolve TLS configuration: explicit paths take priority, then systemd's
-/// $`CREDENTIALS_DIRECTORY` (see systemd.exec(5)), then a self-signed
-/// certificate generated and persisted under the state directory.
+/// $`CREDENTIALS_DIRECTORY` (see systemd.exec(5)), then self-signed
+/// certificates generated and persisted under the state directory.
 ///
 /// Credential file names match the CLI flag names: cert, key, trust.
 fn resolve_tls_config(
@@ -653,7 +653,7 @@ fn resolve_tls_config(
                 warn!(
                     "The server certificate is self-signed while mTLS is enabled. \
                      Clients verifying it against your CA will refuse to connect. \
-                     Pass --cert=/--key= issued by that CA, or have clients pin the key above."
+                     Pass --cert=/--key= issued by that CA, or have clients pin the keys above."
                 );
             }
             load_tls_config(&certs, client_ca.as_deref(), require_mtls)

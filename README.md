@@ -365,13 +365,24 @@ rather than a file, which systemd may only provide on a later
 A `trust` credential without `--require-mtls` won't enable mTLS.
 
 Listeners always speak TLS unless `--insecure` is given. Without
-`--cert=`/`--key=` the bridge generates a self-signed certificate on
-first start, persists it under `$STATE_DIRECTORY`
-(`/var/lib/varlink-httpd` for the shipped unit) and prints the key to
-pin, e.g. `sha256//N/XBoWQvWrJScutg5/l0WO5sC1/QV2th677ylUNaVa8=`. The
-pin covers the public key, not the certificate, so regenerating the
-certificate from the same key keeps existing pins valid. Clients take it
-via `known-hosts` (see below) or `curl --pinnedpubkey`.
+`--cert=`/`--key=` the bridge generates self-signed certificates on
+first start and persists them under `$STATE_DIRECTORY`
+(`/var/lib/varlink-httpd` for the shipped unit): one with a post-quantum
+ML-DSA-87 key, and one with a P-384 key for clients that cannot verify
+ML-DSA.
+
+At startup the bridge prints the key to pin for each certificate:
+
+```
+TLS: using self-signed ML-DSA-87 certificate, pin clients to sha256//O5w1GY3P9hy/+flJTlToMSlz6yaibaywOt/XCBveCAE=
+TLS: using self-signed P-384 certificate, pin clients to sha256//C2UVZGOL8bA6jAFhKg1BxvzU2FIfnGGA/GRZh+Wtn0M=
+```
+
+`varlinkctl-http` records one pin per server in `known-hosts`, that of
+the certificate it is shown on first contact. When ML-DSA support changes
+on either side, in the client's TLS library or in the OpenSSL the bridge
+is built against, the client is shown the other certificate and refuses
+the server until that line is replaced or deleted.
 
 #### systemd credentials
 
@@ -644,9 +655,9 @@ to a guest's vsock port, so authentication is still recommended
 ### SSH key auth over vsock
 
 vsock needs no CA: the guest serves its generated self-signed
-certificate and the host pins it on first contact, so SSH keys are the
-only material to provision. Plain `vsock://` speaks no TLS and reaches
-only an `--insecure` server.
+certificates and the host pins the one it is shown on first contact, so
+SSH keys are the only material to provision. Plain `vsock://` speaks no
+TLS and reaches only an `--insecure` server.
 
 ```console
 # Server (inside the guest):
@@ -756,17 +767,17 @@ Appended hash of API key 'laptop-cli' to /etc/varlink-httpd/api-keys, run with:
 ```
 
 Then, from anywhere that can reach the bridge. The bridge serves TLS
-with a generated self-signed certificate unless `--cert=`/`--key=` are
-given, so the client has to pin the key the server printed on first
-start. curl checks `--pinnedpubkey` independently of the certificate
-chain, so `-k` is still needed to accept the self-signed certificate;
-the pin is what actually authenticates the server. With a certificate
-from a real CA drop `-k` and `--pinnedpubkey` (or replace the latter
-with `--cacert`):
+with generated self-signed certificates unless `--cert=`/`--key=` are
+given, so the client has to pin the keys the server printed at startup,
+both separated by `;` (see [TLS / mTLS](#tls--mtls)). curl checks
+`--pinnedpubkey` independently of the certificate chain, so `-k` is
+still needed to accept the self-signed certificate; the pin is what
+actually authenticates the server. With a certificate from a real CA
+drop `-k` and `--pinnedpubkey` (or replace the latter with `--cacert`):
 
 ```console
 $ export API_KEY=vhb_2048f47eb397b0ee...   # the value printed above
-$ export PIN=sha256//N/XBoWQvWrJScutg5/l0WO5sC1/QV2th677ylUNaVa8=   # printed by the server
+$ export PIN='sha256//O5w1GY3P9hy/+flJTlToMSlz6yaibaywOt/XCBveCAE=;sha256//C2UVZGOL8bA6jAFhKg1BxvzU2FIfnGGA/GRZh+Wtn0M='   # printed by the server
 
 $ curl -sk --pinnedpubkey "$PIN" -H "Authorization: Bearer $API_KEY" \
     https://myhost:1031/services | jq
@@ -857,11 +868,11 @@ Forwarding HTTPS relay wss://relay.example:2062 as node 5c0e2f7a9b1d4e638a2f6c4d
 ```
 
 Callers use the relay as an HTTP proxy with `CONNECT`, so curl works
-with `-p -x`. The bridge's certificate is self-signed, so pin it with
-the `sha256//...` value the bridge prints at startup (`-k` skips the
-CA check, the pin is still enforced):
+with `-p -x`. The bridge's certificates are self-signed, so pin them
+with the `sha256//...` values the bridge prints at startup, separated by
+`;` (`-k` skips the CA check, the pin is still enforced):
 
 ```console
-$ curl -k --pinnedpubkey 'sha256//...' -p -x http://relay.example:2063 -X POST \
+$ curl -k --pinnedpubkey 'sha256//...;sha256//...' -p -x http://relay.example:2063 -X POST \
     https://5c0e2f7a9b1d4e638a2f6c4d9e0b7a13/call/com.example.Ping.Ping -d '{}'
 ```

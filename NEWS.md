@@ -11,3 +11,8 @@ Release notes for operators and users of the clients, newest first.
   in its `known-hosts` file, need the new pin that the server prints at
   startup. On the server, the old `server-cert.pem` and `server-key.pem`
   in the state directory (`/var/lib/varlink-httpd`) can be deleted.
+
+* `varlink-httpd` built against OpenSSL 3.5 or newer also generates an
+  ML-DSA-87 certificate. Clients that support ML-DSA are shown it and need
+  its pin. When ML-DSA support changes on the server or the client, the
+  client is shown the other certificate and needs that one's pin.
