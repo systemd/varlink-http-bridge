@@ -400,6 +400,10 @@ pub(crate) fn unread_credentials(
         .unwrap_or_default()
 }
 
+/// The key file that is read when `--authorized-keys=` is not given,
+/// relative to the root directory.
+pub(crate) const AUTHORIZED_KEYS_FILE: &str = "etc/varlink-httpd/authorized_keys";
+
 // TODO: this is our own config file, so it should follow the
 // /etc > /run > /usr/lib hierarchy like auth_api_key's api-keys file, via
 // find_config(). Not a plain swap though: auth_api_key resolves the
@@ -418,7 +422,7 @@ pub(crate) fn create_ssh_authenticator(
         // Registered even if absent, so it is picked up by maybe_reload()
         // once it appears. Credentials need no registration: current_key_sources()
         // enumerates them on every reload check.
-        (vec![root.join("etc/varlink-httpd/authorized_keys")], creds)
+        (vec![root.join(AUTHORIZED_KEYS_FILE)], creds)
     };
 
     SshKeyAuthenticator::new(paths, creds)
