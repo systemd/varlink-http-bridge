@@ -52,7 +52,9 @@ GET  /ws/services/{service}            → transparent varlink-over-websocket br
 
 The websocket endpoint is a transparent proxy that forwards raw bytes
 between the websocket and the varlink unix socket in both directions.
-Clients are expected to speak raw varlink wire protocol.
+Clients are expected to speak raw varlink wire protocol. A message
+from the client may be at most 4 MiB, the bridge ends the connection
+on a larger one.
 
 An empty binary message is the client's end of input: the bridge shuts
 down its write side to the service and keeps forwarding what the
