@@ -16,3 +16,17 @@ Release notes for operators and users of the clients, newest first.
   ML-DSA-87 certificate. Clients that support ML-DSA are shown it and need
   its pin. When ML-DSA support changes on the server or the client, the
   client is shown the other certificate and needs that one's pin.
+
+* `--cert=` and `--key=` of `varlink-httpd` now have to be given together
+  and replace all certificate credentials.
+
+* `varlink-httpd` no longer reads the `varlink-httpd.tls.certificate` and
+  `varlink-httpd.tls.key` credentials. Rename them to
+  `varlink-httpd.tls.certificate.<name>` and `varlink-httpd.tls.key.<name>`.
+  A credentials directory that cannot be listed now stops startup.
+
+### Other changes
+
+* `varlink-httpd` serves each `varlink-httpd.tls.certificate.<name>`
+  credential with the `varlink-httpd.tls.key.<name>` of the same name.
+  The shipped unit imports them.

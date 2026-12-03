@@ -3,7 +3,7 @@
 //! Self-signed server certificate management.
 //!
 //! TLS is mandatory for TCP listeners, so an operator who provides no
-//! `--cert`/`--key` (or no `cert`/`key` credential) still needs
+//! `--cert`/`--key` (or no certificate credential) still needs
 //! one. Rather than refusing to start, the bridge generates long-lived
 //! self-signed certificates on first run and persists them alongside
 //! their keys, mirroring how `sshd` treats host keys: one with an

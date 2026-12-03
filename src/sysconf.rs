@@ -35,6 +35,12 @@ impl CredentialsLoader {
         path.exists().then_some(path)
     }
 
+    /// Returns the credentials directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Where credential `id` would be, whether or not it exists yet: for a
     /// source that has to be watched before it appears.
     #[must_use]
@@ -139,6 +145,7 @@ mod tests {
         std::fs::write(dir.path().join("cert"), "dummy").unwrap();
 
         let loader = CredentialsLoader::from_dir(dir.path());
+        assert_eq!(loader.dir(), dir.path());
         assert_eq!(loader.path("cert"), Some(dir.path().join("cert")));
         assert_eq!(loader.path("missing"), None);
         assert_eq!(
