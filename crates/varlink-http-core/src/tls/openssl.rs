@@ -143,8 +143,9 @@ impl Acceptor {
         }
         let mut builder = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server())
             .context("creating TLS acceptor")?;
-        // mozilla_modern_v5 allows TLS 1.2, but export_keying_material
-        // for the channel binding requires 1.3
+        // mozilla_modern_v5 already requires TLS 1.3; set explicitly, as
+        // the RFC 9266 channel binding is only guaranteed unique with TLS
+        // 1.3 and must not depend on what a future profile allows
         builder
             .set_min_proto_version(Some(SslVersion::TLS1_3))
             .context("requiring TLS 1.3")?;
