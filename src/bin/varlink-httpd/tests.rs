@@ -1247,6 +1247,16 @@ struct TestPki {
     client_key_pem: Vec<u8>,
 }
 
+impl TestPki {
+    /// Returns the server certificate and its key as one pair.
+    fn server_cert(&self) -> tls::ServerCert {
+        tls::ServerCert {
+            cert: self.server_cert_path.clone(),
+            key: self.server_key_path.clone(),
+        }
+    }
+}
+
 #[rustfmt::skip]
 fn make_test_pki() -> TestPki {
     use std::process::Command;
@@ -1368,13 +1378,7 @@ async fn test_tls_basic_connection() {
     let pki = make_test_pki();
     let varlink_dir = tempfile::tempdir().unwrap();
 
-    let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
-        None,
-        false,
-    )
-    .unwrap();
+    let tls = load_tls_config(&[pki.server_cert()], None, false).unwrap();
 
     let server = run_test_tls_server(varlink_dir.path().to_str().unwrap(), tls).await;
     let ca_cert = reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap();
@@ -1401,8 +1405,7 @@ async fn test_mtls_accepts_client_cert_and_rejects_without() {
     let varlink_dir = tempfile::tempdir().unwrap();
 
     let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
+        &[pki.server_cert()],
         Some(pki.ca_cert_path.to_str().unwrap()),
         true,
     )
@@ -1549,13 +1552,7 @@ async fn test_mtls_trust_reloads_when_ca_appears_and_vanishes() {
     let ca_path = creds_dir.path().join("trust");
 
     // enabled, but the CA is not there yet
-    let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
-        Some(ca_path.to_str().unwrap()),
-        true,
-    )
-    .unwrap();
+    let tls = load_tls_config(&[pki.server_cert()], Some(ca_path.to_str().unwrap()), true).unwrap();
 
     let server = run_test_tls_server(varlink_dir.path().to_str().unwrap(), tls).await;
     let url = format!("https://localhost:{}/health", server.addr.port());
@@ -1599,13 +1596,7 @@ async fn test_mtls_without_ca_rejects_every_client() {
     let pki = make_test_pki();
     let varlink_dir = tempfile::tempdir().unwrap();
 
-    let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
-        None,
-        true,
-    )
-    .unwrap();
+    let tls = load_tls_config(&[pki.server_cert()], None, true).unwrap();
 
     let server = run_test_tls_server(varlink_dir.path().to_str().unwrap(), tls).await;
     let url = format!("https://localhost:{}/health", server.addr.port());
@@ -1674,8 +1665,7 @@ async fn test_varlinkctl_helper_mtls_hostname_describe() {
     let pki = make_test_pki();
 
     let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
+        &[pki.server_cert()],
         Some(pki.ca_cert_path.to_str().unwrap()),
         true,
     )
@@ -1713,8 +1703,7 @@ async fn test_varlinkctl_helper_mtls_no_client_cert() {
     let pki = make_test_pki();
 
     let tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
+        &[pki.server_cert()],
         Some(pki.ca_cert_path.to_str().unwrap()),
         true,
     )
@@ -3228,13 +3217,7 @@ mod sshauth_tests {
         let pki = make_test_pki();
         let (auth, key_path) = make_test_ssh_auth();
 
-        let tls = load_tls_config(
-            pki.server_cert_path.to_str().unwrap(),
-            pki.server_key_path.to_str().unwrap(),
-            None,
-            false,
-        )
-        .unwrap();
+        let tls = load_tls_config(&[pki.server_cert()], None, false).unwrap();
 
         let server = run_test_tls_server_with_auth("/run/systemd", tls, vec![Box::new(auth)]).await;
         let fake_xdg_home = tempfile::tempdir().unwrap();
@@ -3811,13 +3794,7 @@ async fn test_tls_handshake_timeout_drops_a_silent_client() {
     use tokio::io::AsyncReadExt as _;
 
     let pki = make_test_pki();
-    let mut tls = load_tls_config(
-        pki.server_cert_path.to_str().unwrap(),
-        pki.server_key_path.to_str().unwrap(),
-        None,
-        false,
-    )
-    .unwrap();
+    let mut tls = load_tls_config(&[pki.server_cert()], None, false).unwrap();
     tls.handshake_timeout = Duration::from_millis(100);
 
     let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
