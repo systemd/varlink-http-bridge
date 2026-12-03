@@ -3323,6 +3323,7 @@ mod sshauth_tests {
         use axum::http::Request;
         use tower::ServiceExt;
 
+        init_test_logger();
         let (auth, _) = make_test_ssh_auth();
         let app = make_auth_test_router(vec![Box::new(auth)]);
         let response = app
@@ -3343,10 +3344,14 @@ mod sshauth_tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let error = json["error"].as_str().unwrap();
+        assert_eq!(json, serde_json::json!({"error": "authentication failed"}));
         assert!(
-            error.contains("invalid token"),
-            "expected 'invalid token' in error, got: {error}"
+            TEST_LOG_MESSAGES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.starts_with("[DEBUG] auth: rejected GET /services: invalid token")),
+            "the reason must be logged"
         );
     }
 
@@ -3357,12 +3362,15 @@ mod sshauth_tests {
         }
     }
 
+    /// Checks that the body tells the caller nothing about the
+    /// mechanisms and that their errors are logged.
     #[tokio::test]
-    async fn test_all_auth_rejected_errors_and_errors_are_joined() {
+    async fn test_all_auth_rejected_logs_the_errors_and_answers_generically() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
 
+        init_test_logger();
         let app = make_auth_test_router(vec![
             Box::new(RejectingAuthenticator("error1")),
             Box::new(RejectingAuthenticator("error2")),
@@ -3381,8 +3389,15 @@ mod sshauth_tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let error = json["error"].as_str().unwrap();
-        assert_eq!(error, "error1; error2");
+        assert_eq!(json, serde_json::json!({"error": "authentication failed"}));
+        assert!(
+            TEST_LOG_MESSAGES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "[DEBUG] auth: rejected GET /services: error1; error2"),
+            "the mechanism errors must be logged"
+        );
     }
 
     #[tokio::test]
