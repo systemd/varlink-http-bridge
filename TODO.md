@@ -20,10 +20,6 @@
   keeps that task, so an unauthenticated client can pin an unbounded number of
   them. Wants a concurrency limit and a handshake timeout.
 
-* The 401 body is the joined authenticator errors, so an unauthenticated caller
-  learns which mechanisms are enabled and why each one rejected it. Return
-  something generic and keep the detail in the log.
-
 ## `varlinkctl-http`
 
 * `server-ca-file` and `client-cert-file`/`client-key-file` are on-per-client
