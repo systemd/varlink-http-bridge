@@ -6,11 +6,14 @@ use std::path::Path;
 use std::pin::Pin;
 
 use anyhow::{Context, bail};
-use openssl::ssl::{SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
+use openssl::pkey::{PKey, Private};
+use openssl::ssl::{
+    SslAcceptor, SslConnector, SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode, SslVersion,
+};
 use openssl::x509::X509;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{ClientCert, Roots, Verify};
+use super::{ClientCert, Roots, ServerCert, Verify};
 use crate::{TLS_CHANNEL_BINDING_LABEL, TLS_CHANNEL_BINDING_LEN, TlsChannelBinding};
 
 /// An established TLS session over `S`.
@@ -100,19 +103,42 @@ pub fn peer_certificate<S>(stream: &Stream<S>) -> Option<Certificate> {
     stream.ssl().peer_certificate().map(Certificate)
 }
 
-/// The server side of TLS: a certificate and key, TLS 1.3 only.
+/// Loads `key` and checks it against the certificate chain file `cert`.
+fn load_and_check_key(cert: &str, key: &Path) -> anyhow::Result<PKey<Private>> {
+    let pem = std::fs::read(key).with_context(|| format!("reading key {}", key.display()))?;
+    let pkey = PKey::private_key_from_pem(&pem)
+        .with_context(|| format!("parsing key {}", key.display()))?;
+    // in a context of its own: OpenSSL checks a key against the certificate
+    // of its key type, which in the acceptor may be an earlier pair's
+    let mut probe =
+        SslContextBuilder::new(SslMethod::tls_server()).context("creating TLS context")?;
+    probe
+        .set_certificate_chain_file(cert)
+        .with_context(|| format!("loading certificate {cert}"))?;
+    probe
+        .set_private_key(&pkey)
+        .and_then(|()| probe.check_private_key())
+        .with_context(|| format!("certificate {cert} and key {} do not match", key.display()))?;
+    Ok(pkey)
+}
+
+/// The server side of TLS: certificates and their keys, TLS 1.3 only.
 #[derive(Clone)]
 pub struct Acceptor(SslAcceptor);
 
 impl Acceptor {
-    /// Loads the PEM certificate chain and key. With `require_client_cert`
-    /// a handshake only succeeds for a client certificate that the CAs
-    /// passed to [`Acceptor::accept`] vouch for.
+    /// Loads the PEM certificate chain and key of each of `certs`. Each
+    /// handshake presents the one the client's signature algorithms allow.
+    /// With `require_client_cert` a handshake only succeeds for a client
+    /// certificate that the CAs passed to [`Acceptor::accept`] vouch for.
     ///
     /// # Errors
-    /// Returns an error if the certificate or key cannot be loaded or do
-    /// not match.
-    pub fn new(cert_path: &str, key_path: &str, require_client_cert: bool) -> anyhow::Result<Self> {
+    /// Returns an error if `certs` is empty, a pair cannot be loaded or does
+    /// not match, or two certificates have keys of the same type.
+    pub fn new(certs: &[ServerCert], require_client_cert: bool) -> anyhow::Result<Self> {
+        if certs.is_empty() {
+            bail!("no server certificate given");
+        }
         let mut builder = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server())
             .context("creating TLS acceptor")?;
         // mozilla_modern_v5 allows TLS 1.2, but export_keying_material
@@ -120,15 +146,42 @@ impl Acceptor {
         builder
             .set_min_proto_version(Some(SslVersion::TLS1_3))
             .context("requiring TLS 1.3")?;
-        builder
-            .set_certificate_chain_file(cert_path)
-            .with_context(|| format!("loading certificate {cert_path}"))?;
-        builder
-            .set_private_key_file(key_path, SslFiletype::PEM)
-            .with_context(|| format!("loading key {key_path}"))?;
-        builder
-            .check_private_key()
-            .context("certificate and key do not match")?;
+        let mut loaded: Vec<(&Path, PKey<Private>)> = Vec::with_capacity(certs.len());
+        for pair in certs {
+            let cert_path = pair.cert.to_str().with_context(|| {
+                format!("certificate path {} is not UTF-8", pair.cert.display())
+            })?;
+            let pkey = load_and_check_key(cert_path, &pair.key)?;
+            builder
+                .set_certificate_chain_file(cert_path)
+                .with_context(|| format!("loading certificate {}", pair.cert.display()))?;
+            builder
+                .set_private_key(&pkey)
+                .with_context(|| format!("loading key {}", pair.key.display()))?;
+            // OpenSSL keeps one certificate per key type, counting all EC
+            // curves as one type, and silently replaces an earlier one.
+            // Installing an earlier key again fails if its certificate was
+            // replaced, unless it is the very same key.
+            // https://docs.openssl.org/3.5/man3/SSL_CTX_use_certificate/
+            for (earlier_cert, earlier_pkey) in &loaded {
+                if earlier_pkey.public_eq(&pkey) {
+                    bail!(
+                        "certificates {} and {} have the same key",
+                        earlier_cert.display(),
+                        pair.cert.display()
+                    );
+                }
+                builder.set_private_key(earlier_pkey).with_context(|| {
+                    format!(
+                        "certificates {} and {} have keys of the same type, \
+                         and only one certificate per key type can be served",
+                        earlier_cert.display(),
+                        pair.cert.display()
+                    )
+                })?;
+            }
+            loaded.push((&pair.cert, pkey));
+        }
         if require_client_cert {
             builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
         }
@@ -322,12 +375,20 @@ mod tests {
 
     type Identity = (X509, openssl::pkey::PKey<openssl::pkey::Private>);
 
-    /// A throwaway CA, or a leaf signed by `issuer` when one is given.
+    /// A throwaway P-256 CA, or a leaf signed by `issuer` when one is given.
     fn identity(cn: &str, issuer: Option<&Identity>) -> Identity {
-        use openssl::{asn1::Asn1Time, ec, hash::MessageDigest, nid::Nid, pkey::PKey, x509};
+        identity_with_key(cn, ec_key(openssl::nid::Nid::X9_62_PRIME256V1), issuer)
+    }
 
-        let group = ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(ec::EcKey::generate(&group).unwrap()).unwrap();
+    /// A fresh EC key on `curve`.
+    fn ec_key(curve: openssl::nid::Nid) -> PKey<Private> {
+        let group = openssl::ec::EcGroup::from_curve_name(curve).unwrap();
+        PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    /// Like [`identity`], with `key` instead of a fresh P-256 key.
+    fn identity_with_key(cn: &str, key: PKey<Private>, issuer: Option<&Identity>) -> Identity {
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, nid::Nid, pkey::Id, x509};
 
         let mut nb = x509::X509NameBuilder::new().unwrap();
         nb.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
@@ -355,9 +416,224 @@ mod tests {
             )
             .unwrap();
         }
-        b.sign(issuer.map_or(&key, |(_, k)| k), MessageDigest::sha256())
-            .unwrap();
+        let signer = issuer.map_or(&key, |(_, k)| k);
+        // EdDSA takes no separate digest
+        let digest = match signer.id() {
+            Id::ED25519 | Id::ED448 => MessageDigest::null(),
+            _ => MessageDigest::sha256(),
+        };
+        b.sign(signer, digest).unwrap();
         (b.build(), key)
+    }
+
+    /// Writes `identity` to `dir` as `<name>.pem` and `<name>.key`.
+    fn write_server_cert(dir: &Path, name: &str, identity: &Identity) -> ServerCert {
+        let server_cert = ServerCert {
+            cert: dir.join(format!("{name}.pem")),
+            key: dir.join(format!("{name}.key")),
+        };
+        std::fs::write(&server_cert.cert, identity.0.to_pem().unwrap()).unwrap();
+        std::fs::write(
+            &server_cert.key,
+            identity.1.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        server_cert
+    }
+
+    /// Returns the certificate `acceptor` shows a client that offers only
+    /// `sigalgs`, in `SSL_CTX_set1_sigalgs_list` syntax.
+    async fn served_certificate(acceptor: &Acceptor, sigalgs: &str) -> X509 {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let acceptor = acceptor.clone();
+        let server = tokio::spawn(async move { acceptor.accept(None, theirs).await.map(drop) });
+
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        connector.set_sigalgs_list(sigalgs).unwrap();
+        let ssl = connector
+            .build()
+            .configure()
+            .unwrap()
+            .verify_hostname(false)
+            .into_ssl("srv")
+            .unwrap();
+        let mut tls = tokio_openssl::SslStream::new(ssl, ours).unwrap();
+        Pin::new(&mut tls)
+            .connect()
+            .await
+            .unwrap_or_else(|e| panic!("handshake offering {sigalgs} failed: {e}"));
+        let cert = tls
+            .ssl()
+            .peer_certificate()
+            .expect("the server presented no certificate");
+        // read until the server hangs up, so it can send its session tickets
+        // to an open socket
+        let _ = tokio::io::AsyncReadExt::read(&mut tls, &mut [0u8; 1]).await;
+        server
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("server side of the handshake failed: {e:#}"));
+        cert
+    }
+
+    #[tokio::test]
+    async fn serves_the_certificate_the_client_can_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let ecdsa = identity("ecdsa", None);
+        let ed25519 = identity_with_key("ed25519", PKey::generate_ed25519().unwrap(), None);
+        let acceptor = Acceptor::new(
+            &[
+                write_server_cert(dir.path(), "ecdsa", &ecdsa),
+                write_server_cert(dir.path(), "ed25519", &ed25519),
+            ],
+            false,
+        )
+        .unwrap();
+
+        for (sigalgs, expected) in [("ECDSA+SHA256", &ecdsa.0), ("ed25519", &ed25519.0)] {
+            assert!(
+                served_certificate(&acceptor, sigalgs).await == *expected,
+                "a client offering {sigalgs} must be shown the matching certificate"
+            );
+        }
+    }
+
+    /// Asserts that `certs` are refused with an error that says `what` and
+    /// names the certificates of `first` and `second`.
+    fn assert_refused(certs: &[ServerCert], what: &str, first: &ServerCert, second: &ServerCert) {
+        let Err(err) = Acceptor::new(certs, false) else {
+            panic!("{certs:?} must be refused");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(what)
+                && msg.contains(&*first.cert.to_string_lossy())
+                && msg.contains(&*second.cert.to_string_lossy()),
+            "unexpected error for {certs:?}: {err:#}"
+        );
+    }
+
+    #[test]
+    fn refuses_two_certificates_of_the_same_key_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let p256 = write_server_cert(dir.path(), "p256", &identity("p256", None));
+        let p384 = identity_with_key("p384", ec_key(openssl::nid::Nid::SECP384R1), None);
+        let p384 = write_server_cert(dir.path(), "p384", &p384);
+
+        for (first, second) in [(&p256, &p384), (&p384, &p256)] {
+            let certs = [first.clone(), second.clone()];
+            assert_refused(&certs, "keys of the same type", first, second);
+        }
+    }
+
+    #[test]
+    fn refuses_two_certificates_of_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p256 = identity("p256", None);
+        let renewed = identity_with_key("p256-renewed", p256.1.clone(), None);
+        let p256 = write_server_cert(dir.path(), "p256", &p256);
+        let renewed = write_server_cert(dir.path(), "p256-renewed", &renewed);
+
+        for second in [&renewed, &p256] {
+            let certs = [p256.clone(), second.clone()];
+            assert_refused(&certs, "have the same key", &p256, second);
+        }
+    }
+
+    #[test]
+    fn refuses_a_certificate_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let cert = ServerCert {
+            cert: std::ffi::OsStr::from_bytes(b"/nonexistent/\xff.pem").into(),
+            key: "/nonexistent/key.pem".into(),
+        };
+        let Err(err) = Acceptor::new(std::slice::from_ref(&cert), false) else {
+            panic!("{cert:?} must be refused");
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("certificate path {} is not UTF-8", cert.cert.display())
+        );
+    }
+
+    #[test]
+    fn refuses_an_empty_list_of_certificates() {
+        let Err(err) = Acceptor::new(&[], false) else {
+            panic!("an acceptor without a certificate must be refused");
+        };
+        assert!(
+            format!("{err:#}").contains("no server certificate"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn names_the_pair_that_does_not_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let ed25519 = |cn| identity_with_key(cn, PKey::generate_ed25519().unwrap(), None);
+        let good = write_server_cert(dir.path(), "good", &identity("good", None));
+        let other = write_server_cert(dir.path(), "other", &ed25519("other"));
+        let bad = write_server_cert(dir.path(), "bad", &ed25519("bad"));
+
+        // a key of the same type, and the earlier pair's key of another type
+        for key in [&other.key, &good.key] {
+            let bad = ServerCert {
+                cert: bad.cert.clone(),
+                key: key.clone(),
+            };
+            let Err(err) = Acceptor::new(&[good.clone(), bad.clone()], false) else {
+                panic!("{bad:?} must be refused");
+            };
+            assert_eq!(
+                format!("{err}"),
+                format!(
+                    "certificate {} and key {} do not match",
+                    bad.cert.display(),
+                    bad.key.display()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_chain_combined_and_trusted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = identity("ca", None);
+        let leaf = identity("leaf", Some(&ca));
+        let chain = write_server_cert(dir.path(), "chain", &leaf);
+        let leaf_pem = leaf.0.to_pem().unwrap();
+        let ca_pem = ca.0.to_pem().unwrap();
+        std::fs::write(&chain.cert, [&leaf_pem[..], &ca_pem].concat()).unwrap();
+        let combined = dir.path().join("combined.pem");
+        let key_pem = leaf.1.private_key_to_pem_pkcs8().unwrap();
+        std::fs::write(&combined, [&leaf_pem[..], &ca_pem, &key_pem].concat()).unwrap();
+        // without trust settings, a TRUSTED CERTIFICATE has the plain encoding
+        let trusted_pem = String::from_utf8(leaf_pem)
+            .unwrap()
+            .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----");
+        let trusted = ServerCert {
+            cert: dir.path().join("trusted.pem"),
+            key: chain.key.clone(),
+        };
+        std::fs::write(&trusted.cert, [trusted_pem.as_bytes(), &ca_pem].concat()).unwrap();
+
+        for server_cert in [
+            chain,
+            ServerCert {
+                cert: combined.clone(),
+                key: combined,
+            },
+            trusted,
+        ] {
+            let acceptor = Acceptor::new(std::slice::from_ref(&server_cert), false)
+                .unwrap_or_else(|e| panic!("{server_cert:?} must load: {e:#}"));
+            assert!(
+                served_certificate(&acceptor, "ECDSA+SHA256").await == leaf.0,
+                "{server_cert:?} must serve its first certificate"
+            );
+        }
     }
 
     fn write_ca(dir: &std::path::Path, cert: &X509) -> std::path::PathBuf {

@@ -603,7 +603,13 @@ fn load_tls_config(
     require_client_cert: bool,
 ) -> anyhow::Result<TlsConfig> {
     Ok(TlsConfig {
-        acceptor: tls::Acceptor::new(cert_path, key_path, require_client_cert)?,
+        acceptor: tls::Acceptor::new(
+            &[tls::ServerCert {
+                cert: cert_path.into(),
+                key: key_path.into(),
+            }],
+            require_client_cert,
+        )?,
         // The CAs are configured per-handshake.
         client_trust: require_client_cert.then(|| Arc::new(ClientTrust::new(client_ca_path))),
         handshake_timeout: TLS_HANDSHAKE_TIMEOUT,

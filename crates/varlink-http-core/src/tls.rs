@@ -28,6 +28,15 @@ pub struct ClientCert {
     pub key: std::path::PathBuf,
 }
 
+/// A server certificate for an [`Acceptor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCert {
+    /// The certificate chain, PEM.
+    pub cert: std::path::PathBuf,
+    /// The private key for it, PEM.
+    pub key: std::path::PathBuf,
+}
+
 /// Decides whether a server certificate is acceptable, given the certificate
 /// and whether it validated against the [`Roots`]. Runs during the handshake,
 /// before any client certificate is sent.

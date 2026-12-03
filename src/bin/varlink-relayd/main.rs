@@ -79,9 +79,13 @@ fn parse_args() -> Result<Args> {
     warn!("running with --insecure: anyone reaching {bind_node} can claim any node id");
 
     let tls = match (cert, key) {
-        (Some(cert), Some(key)) => {
-            Some(varlink_http_bridge::tls::Acceptor::new(&cert, &key, false)?)
-        }
+        (Some(cert), Some(key)) => Some(varlink_http_bridge::tls::Acceptor::new(
+            &[varlink_http_bridge::tls::ServerCert {
+                cert: cert.into(),
+                key: key.into(),
+            }],
+            false,
+        )?),
         (None, None) if insecure => {
             warn!("no --cert/--key: nodes connect over plain ws://");
             None
