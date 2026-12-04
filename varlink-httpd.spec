@@ -11,7 +11,7 @@ URL:            https://github.com/systemd/varlink-http-bridge
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.85
+BuildRequires:  rust >= 1.89
 BuildRequires:  just
 BuildRequires:  openssl-devel
 BuildRequires:  pkgconfig
