@@ -860,6 +860,44 @@ async fn assert_ws_closed_cleanly(ws: &mut WsStream) {
     assert!(ws.next().await.is_none(), "expected end of stream");
 }
 
+/// Asserts that the bridge ends the connection when it is sent `msgs`.
+async fn assert_ws_ended_by(msgs: Vec<WsMsg>) {
+    let stub = run_stub_varlink_socket(true);
+    let (_server, mut ws) = connect_stub_ws(&stub).await;
+    for msg in msgs {
+        // the bridge may be gone before the send is through
+        let _ = ws.send(msg).await;
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(30), ws.next())
+        .await
+        .expect("the connection must end");
+    assert!(matches!(outcome, Some(Err(_))), "connection still open");
+}
+
+#[tokio::test]
+async fn test_ws_message_over_the_limit_ends_the_connection() {
+    assert_ws_ended_by(vec![WsMsg::Binary(vec![0; MAX_CLIENT_REQUEST + 1].into())]).await;
+}
+
+/// Checks that the limit holds for a message split into frames that are
+/// each under it.
+#[tokio::test]
+async fn test_ws_fragmented_message_over_the_limit_ends_the_connection() {
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+
+    let half = vec![0; MAX_CLIENT_REQUEST / 2 + 1];
+    assert_ws_ended_by(vec![
+        WsMsg::Frame(Frame::message(
+            half.clone(),
+            OpCode::Data(Data::Binary),
+            false,
+        )),
+        WsMsg::Frame(Frame::message(half, OpCode::Data(Data::Continue), true)),
+    ])
+    .await;
+}
+
 #[tokio::test]
 async fn test_ws_close_from_client_is_answered() {
     let stub = run_stub_varlink_socket(true);
