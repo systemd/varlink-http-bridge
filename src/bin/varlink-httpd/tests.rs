@@ -2033,6 +2033,179 @@ fn test_certificate_subject_multiple_fields() {
     assert_eq!(subject, "O=TestOrg, CN=multi-field");
 }
 
+// --- ML-DSA with operator-supplied certificates ---
+
+// rust-openssl creates ML-DSA keys only when built against OpenSSL 3.5
+#[cfg(ossl350)]
+mod ml_dsa_tests {
+    use super::*;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::{Id, KeyType, PKey, Private};
+    use openssl::x509::X509;
+    use varlink_http_client::ServerTrust;
+
+    /// A certificate and its key.
+    struct Identity {
+        cert: X509,
+        key: PKey<Private>,
+    }
+
+    impl Identity {
+        /// Returns a certificate for 127.0.0.1 with a fresh ML-DSA-65 key,
+        /// signed by `issuer` or self-signed. Only a `ca` may issue others.
+        fn ml_dsa(cn: &str, issuer: Option<&Identity>, ca: bool) -> Self {
+            let mut seed = [0; 32];
+            openssl::rand::rand_bytes(&mut seed).unwrap();
+            let key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed).unwrap();
+            Self::new(cn, key, issuer, ca)
+        }
+
+        /// Like [`Identity::ml_dsa`], self-signed with a P-384 key.
+        fn p384(cn: &str) -> Self {
+            let group =
+                openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::SECP384R1).unwrap();
+            let key = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+            Self::new(cn, key, None, false)
+        }
+
+        /// Like [`Identity::ml_dsa`], with `key`.
+        fn new(cn: &str, key: PKey<Private>, issuer: Option<&Identity>, ca: bool) -> Self {
+            use openssl::asn1::Asn1Time;
+            use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+
+            let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, cn)
+                .unwrap();
+            let name = name.build();
+            let mut b = X509::builder().unwrap();
+            b.set_version(2).unwrap();
+            b.set_subject_name(&name).unwrap();
+            b.set_issuer_name(issuer.map_or(&*name, |i| i.cert.subject_name()))
+                .unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            if ca {
+                let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+                b.append_extension(constraints).unwrap();
+            } else {
+                let san = SubjectAlternativeName::new()
+                    .ip("127.0.0.1")
+                    .build(&b.x509v3_context(issuer.map(|i| &*i.cert), None))
+                    .unwrap();
+                b.append_extension(san).unwrap();
+            }
+            let signer = issuer.map_or(&key, |i| &i.key);
+            // ML-DSA signs the certificate itself, without a digest
+            let digest = if signer.id() == Id::EC {
+                MessageDigest::sha384()
+            } else {
+                MessageDigest::null()
+            };
+            b.sign(signer, digest).unwrap();
+            Self {
+                cert: b.build(),
+                key,
+            }
+        }
+
+        /// Writes the certificate and key to `dir` as `<name>.pem` and
+        /// `<name>-key.pem`.
+        fn write(&self, dir: &std::path::Path, name: &str) -> tls::ServerCert {
+            let pair = tls::ServerCert {
+                cert: dir.join(format!("{name}.pem")),
+                key: dir.join(format!("{name}-key.pem")),
+            };
+            std::fs::write(&pair.cert, self.cert.to_pem().unwrap()).unwrap();
+            std::fs::write(&pair.key, self.key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+            pair
+        }
+
+        /// Returns the key's pin as varlink-httpd prints it, computed
+        /// without `tls::Certificate`.
+        fn pin(&self) -> String {
+            let spki = self.cert.public_key().unwrap().public_key_to_der().unwrap();
+            let digest = openssl::hash::hash(MessageDigest::sha256(), &spki).unwrap();
+            format!("sha256//{}", data_encoding::BASE64.encode(&digest))
+        }
+    }
+
+    /// Connects to the stub service behind `server` with `client`.
+    async fn connect(
+        client: varlink_http_client::Client,
+        server: &TestServer<std::net::SocketAddr>,
+    ) -> anyhow::Result<()> {
+        let url = format!("https://{}/ws/services/io.test.Stub", server.addr);
+        client.connect(&url).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn test_mtls_accepts_an_ml_dsa_client_certificate_from_an_ml_dsa_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Identity::ml_dsa("ca", None, true);
+        let ca_path = ca.write(dir.path(), "ca").cert;
+        let server_cert = Identity::ml_dsa("server", Some(&ca), false).write(dir.path(), "server");
+        let client = Identity::ml_dsa("client", Some(&ca), false).write(dir.path(), "client");
+        let other_ca = Identity::ml_dsa("other-ca", None, true);
+        let stranger = Identity::ml_dsa("stranger", Some(&other_ca), false);
+        let stranger = stranger.write(dir.path(), "stranger");
+
+        let stub = run_stub_varlink_socket(true);
+        let tls = load_tls_config(&[server_cert], Some(ca_path.to_str().unwrap()), true).unwrap();
+        let server = run_test_tls_server(stub.path.to_str().unwrap(), tls).await;
+        let client_with = |pair: &tls::ServerCert| {
+            varlink_http_client::Client::builder()
+                .trust(ServerTrust::Ca(ca_path.clone()))
+                .client_cert(&pair.cert, &pair.key)
+                .build()
+                .unwrap()
+        };
+
+        connect(client_with(&client), &server)
+            .await
+            .expect("a client certificate the ML-DSA CA issued must be accepted");
+        assert!(
+            connect(client_with(&stranger), &server).await.is_err(),
+            "a client certificate another ML-DSA CA issued must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_client_pins_an_operator_supplied_ml_dsa_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ml_dsa = Identity::ml_dsa("server", None, false);
+        let p384 = Identity::p384("server");
+        let certs = [
+            ml_dsa.write(dir.path(), "server-mldsa"),
+            p384.write(dir.path(), "server-p384"),
+        ];
+
+        let stub = run_stub_varlink_socket(true);
+        let tls = load_tls_config(&certs, None, false).unwrap();
+        let server = run_test_tls_server(stub.path.to_str().unwrap(), tls).await;
+        let pinning = |pin: String| {
+            varlink_http_client::Client::builder()
+                .trust(ServerTrust::Pin(pin))
+                .build()
+                .unwrap()
+        };
+
+        connect(pinning(ml_dsa.pin()), &server)
+            .await
+            .expect("the pin of the ML-DSA certificate must be accepted");
+        // a client that can verify ML-DSA is shown the ML-DSA certificate
+        let err = connect(pinning(p384.pin()), &server)
+            .await
+            .expect_err("the pin of the P-384 certificate must be refused");
+        assert!(
+            format!("{err:#}").contains("does not match the pinned one"),
+            "unexpected error: {err:#}"
+        );
+    }
+}
+
 // --- bind address parsing tests ---
 
 #[test]
