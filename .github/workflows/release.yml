@@ -21,6 +21,7 @@ jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
+      version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
       prev: ${{ steps.next.outputs.prev }}
     steps:
@@ -75,6 +76,7 @@ jobs:
           fi
 
           {
+            echo "version=$version"
             echo "tag=$tag"
             echo "prev=$prev"
           } >> "$GITHUB_OUTPUT"
@@ -90,10 +92,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
           TAG: ${{ needs.version.outputs.tag }}
           PREV: ${{ needs.version.outputs.prev }}
           RC: ${{ inputs.rc }}
@@ -112,5 +116,16 @@ jobs:
           fi
           if [ "$RC" = true ]; then
             args+=(--prerelease)
+          fi
+          # The NEWS.md section of the version goes before the generated notes.
+          awk -v h="## Changes with $VERSION" '
+            $0 == h { f = 1; next }
+            f && /^## / { exit }
+            f { sub(/^###/, "##"); print }
+          ' NEWS.md > "$RUNNER_TEMP/news.md"
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/news.md"; then
+            args+=(--notes-file "$RUNNER_TEMP/news.md")
+          else
+            echo "::warning file=NEWS.md::no entries for $VERSION"
           fi
           gh release create "$TAG" "${args[@]}"
