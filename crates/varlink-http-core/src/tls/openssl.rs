@@ -148,9 +148,7 @@ impl Acceptor {
             .context("requiring TLS 1.3")?;
         let mut loaded: Vec<(&Path, PKey<Private>)> = Vec::with_capacity(certs.len());
         for pair in certs {
-            let cert_path = pair.cert.to_str().with_context(|| {
-                format!("certificate path {} is not UTF-8", pair.cert.display())
-            })?;
+            let cert_path = utf8_path(&pair.cert, "certificate")?;
             let pkey = load_and_check_key(cert_path, &pair.key)?;
             builder
                 .set_certificate_chain_file(cert_path)
@@ -221,6 +219,13 @@ impl Acceptor {
     }
 }
 
+/// Returns `path` as a string for rust-openssl's file loaders, which panic on
+/// a path that is not UTF-8. `what` names the file in the error.
+fn utf8_path<'a>(path: &'a Path, what: &str) -> anyhow::Result<&'a str> {
+    path.to_str()
+        .with_context(|| format!("{what} path {} is not UTF-8", path.display()))
+}
+
 /// Returns a trust store holding only the certificates in `ca_path`.
 fn exclusive_ca_store(ca_path: &Path) -> anyhow::Result<openssl::x509::store::X509Store> {
     let pem = std::fs::read(ca_path)
@@ -276,11 +281,13 @@ impl Connector {
             .context("requiring TLS 1.3")?;
 
         if let Some(ClientCert { cert, key }) = client_cert {
+            let cert_path = utf8_path(cert, "client certificate")?;
+            let key_path = utf8_path(key, "client key")?;
             builder
-                .set_certificate_chain_file(cert)
+                .set_certificate_chain_file(cert_path)
                 .with_context(|| format!("loading client certificate {}", cert.display()))?;
             builder
-                .set_private_key_file(key, SslFiletype::PEM)
+                .set_private_key_file(key_path, SslFiletype::PEM)
                 .with_context(|| format!("loading client key {}", key.display()))?;
             builder
                 .check_private_key()
@@ -556,6 +563,38 @@ mod tests {
             err.to_string(),
             format!("certificate path {} is not UTF-8", cert.cert.display())
         );
+    }
+
+    #[test]
+    fn connector_refuses_a_client_certificate_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let not_utf8 = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/nonexistent/\xff"));
+        let utf8 = std::path::PathBuf::from("/nonexistent/file.pem");
+        for (client_cert, expected) in [
+            (
+                ClientCert {
+                    cert: not_utf8.clone(),
+                    key: utf8.clone(),
+                },
+                format!(
+                    "client certificate path {} is not UTF-8",
+                    not_utf8.display()
+                ),
+            ),
+            (
+                ClientCert {
+                    cert: utf8.clone(),
+                    key: not_utf8.clone(),
+                },
+                format!("client key path {} is not UTF-8", not_utf8.display()),
+            ),
+        ] {
+            let Err(err) = Connector::new(&Roots::System, Some(&client_cert), None) else {
+                panic!("{client_cert:?} must be refused");
+            };
+            assert_eq!(err.to_string(), expected);
+        }
     }
 
     #[test]
