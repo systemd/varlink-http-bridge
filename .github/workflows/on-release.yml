@@ -49,6 +49,29 @@ jobs:
           if [ -z "$(gh api --paginate "$milestones?state=all" --jq ".[] | select(.title == \"v$NEXT\") | .number")" ]; then
             gh api "$milestones" -f title="v$NEXT" > /dev/null
           fi
+      - name: Bump version
+        env:
+          NEXT: ${{ steps.next.outputs.version }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^version = \".*\"/version = \"$NEXT\"/" Cargo.toml crates/*/Cargo.toml
+          sed -i "s/^Version:\( *\).*/Version:\1$NEXT/" varlink-httpd.spec
+          cargo update --workspace
+      - name: Add NEWS.md section
+        env:
+          NEXT: ${{ steps.next.outputs.version }}
+        run: |
+          set -euo pipefail
+          heading="## Changes with $NEXT"
+          if grep -qxF "$heading" NEWS.md; then
+            exit 0
+          fi
+          awk -v h="$heading" '
+            !done && /^## / { print h; print ""; done = 1 }
+            { print }
+            END { if (!done) { print ""; print h } }
+          ' NEWS.md > NEWS.md.new
+          mv NEWS.md.new NEWS.md
       - name: Open version bump PR
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,10 +81,6 @@ jobs:
           set -euo pipefail
           branch="bump-version-$NEXT"
           title="many: bump version to $NEXT"
-
-          sed -i "s/^version = \".*\"/version = \"$NEXT\"/" Cargo.toml crates/*/Cargo.toml
-          sed -i "s/^Version:\( *\).*/Version:\1$NEXT/" varlink-httpd.spec
-          cargo update --workspace
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch --create "$branch"
