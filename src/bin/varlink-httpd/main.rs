@@ -889,7 +889,7 @@ async fn auth_middleware(
                 accepted = true;
                 break;
             }
-            Err(e) => errors.push(e.to_string()),
+            Err(e) => errors.push(format!("{e:#}")),
         }
     }
     if accepted {
@@ -905,9 +905,11 @@ async fn auth_middleware(
         "auth: rejected {} {}: {joined}",
         auth_request.method, auth_request.path
     );
+    // the errors would tell a caller which mechanisms are enabled and why
+    // each one turned it down
     (
         StatusCode::UNAUTHORIZED,
-        axum::Json(json!({"error": joined})),
+        axum::Json(json!({"error": "authentication failed"})),
     )
         .into_response()
 }

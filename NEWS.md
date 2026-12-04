@@ -37,3 +37,6 @@ Release notes for operators and users of the clients, newest first.
 * `varlink-httpd` serves each `varlink-httpd.tls.certificate.<name>`
   credential with the `varlink-httpd.tls.key.<name>` of the same name.
   The shipped unit imports them.
+
+* `varlink-httpd` answers a failed authentication with a fixed
+  "authentication failed" error. The reason is only in the debug log.
