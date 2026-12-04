@@ -42,7 +42,8 @@ impl Certificate {
     /// `curl --pinnedpubkey sha256//…` expects.
     ///
     /// # Errors
-    /// Returns an error if the key cannot be extracted or DER-encoded.
+    /// Returns an error if the key cannot be extracted or DER-encoded, or
+    /// SHA-256 is not available.
     pub fn public_key_pin(&self) -> anyhow::Result<String> {
         let spki = self
             .0
@@ -50,7 +51,8 @@ impl Certificate {
             .context("reading certificate public key")?
             .public_key_to_der()
             .context("encoding SubjectPublicKeyInfo")?;
-        Ok(super::base64(&sha256(&spki)))
+        let digest = sha256(&spki).context("hashing SubjectPublicKeyInfo")?;
+        Ok(super::base64(&digest))
     }
 
     /// Returns whether the certificate names itself as its own issuer.
@@ -341,9 +343,17 @@ impl Connector {
 }
 
 /// Returns the SHA-256 digest of `data`.
-#[must_use]
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    openssl::sha::sha256(data)
+///
+/// # Errors
+/// Returns an error if the TLS library cannot compute SHA-256.
+pub fn sha256(data: &[u8]) -> anyhow::Result<[u8; 32]> {
+    // not openssl::sha::sha256, which ignores a failure and returns
+    // uninitialized memory
+    let digest = openssl::hash::hash(openssl::hash::MessageDigest::sha256(), data)
+        .context("computing SHA-256")?;
+    (*digest)
+        .try_into()
+        .context("SHA-256 digest has an unexpected length")
 }
 
 /// Returns the HMAC-SHA256 of `msg` under `key`.
@@ -782,6 +792,48 @@ mod tests {
                 "reject={reject}: the server must only see our certificate when we accept it"
             );
         }
+    }
+
+    #[test]
+    fn sha256_matches_a_known_digest() {
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&sha256(b"abc").unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_fails_when_no_provider_offers_it() {
+        const CHILD: &str = "VARLINK_HTTP_CORE_TEST_NO_SHA256";
+        if std::env::var_os(CHILD).is_some() {
+            let result = sha256(b"abc");
+            assert!(result.is_err(), "SHA-256 without a provider: {result:?}");
+            return;
+        }
+        // the provider configuration is process-wide, so run in a child
+        // whose OpenSSL loads only the base provider, which has no digests
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("openssl.cnf");
+        std::fs::write(
+            &conf,
+            "openssl_conf = init\n[init]\nproviders = providers\n\
+             [providers]\nbase = base\n[base]\nactivate = 1\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tls::openssl::tests::sha256_fails_when_no_provider_offers_it",
+            ])
+            .env(CHILD, "1")
+            .env("OPENSSL_CONF", &conf)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stdout.windows(8).any(|w| w == b"1 passed"),
+            "the child test failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[test]

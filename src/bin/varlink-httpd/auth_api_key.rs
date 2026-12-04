@@ -327,7 +327,8 @@ impl Authenticator for ApiKeyAuthenticator {
 
         let token_str = request.bearer_token()?;
         validate_api_key(token_str)?;
-        let digest = varlink_http_bridge::tls::sha256(token_str.as_bytes());
+        let digest =
+            varlink_http_bridge::tls::sha256(token_str.as_bytes()).context("hashing API key")?;
         let name = keys.lookup(&digest).context("unknown API key")?;
 
         info!(
@@ -417,7 +418,8 @@ pub(crate) fn append_api_key(path: &Path, key: &str, name: Option<&str>) -> anyh
 
     validate_api_key(key)?;
 
-    let hex = HEXLOWER.encode(&varlink_http_bridge::tls::sha256(key.as_bytes()));
+    let digest = varlink_http_bridge::tls::sha256(key.as_bytes()).context("hashing API key")?;
+    let hex = HEXLOWER.encode(&digest);
     let name = name.unwrap_or(&hex[..8]);
     // The name is a whitespace-separated field on the key line.
     if name.chars().any(char::is_whitespace) {
