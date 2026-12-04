@@ -66,6 +66,9 @@ pub const MAX_TUNNEL_STREAMS: u32 = 64;
 /// not an allocation.
 pub const CONNECTION_WINDOW: u32 = STREAM_WINDOW * MAX_TUNNEL_STREAMS;
 
+/// The largest header list either end of the tunnel accepts.
+const MAX_HEADER_LIST: u32 = 4 * 1024;
+
 /// How long [`TunnelStream::client`] waits for the node to answer a new
 /// stream. A node whose accept loop is wedged would otherwise hold every
 /// new caller forever, and each of those waits is also a stream slot
@@ -111,6 +114,9 @@ where
         .initial_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
         .max_concurrent_streams(MAX_TUNNEL_STREAMS)
+        // the tunnel only ever carries `CONNECT varlink-tunnel-v1` and a
+        // status line, so h2's 16MiB default is memory for the peer to fill
+        .max_header_list_size(MAX_HEADER_LIST)
         .handshake(io)
         .await
 }
@@ -138,6 +144,9 @@ where
         // PUSH_PROMISE is a protocol error rather than a reserved stream
         // parked until its parent closes
         .enable_push(false)
+        // the headers the tunnel carries are a few dozen bytes, see
+        // server_handshake
+        .max_header_list_size(MAX_HEADER_LIST)
         .handshake(io)
         .await
 }
@@ -566,6 +575,77 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// Builds a CONNECT like the relay's, with `pad` as an extra header.
+    fn connect_request(pad: &str) -> http::Request<()> {
+        http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("varlink-tunnel-v1")
+            .header("x-pad", pad)
+            .body(())
+            .unwrap()
+    }
+
+    /// Checks that neither end buffers a header list over the bound,
+    /// whichever side sends it: the node never yields the stream and the
+    /// relay gets a refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_header_list_is_refused_on_both_ends() {
+        // h2 does not enforce the peer's limit when sending, which is what
+        // lets the test drive one through
+        let pad = "x".repeat(2 * MAX_HEADER_LIST as usize);
+
+        // from the relay: the node's first accept must not be the stream
+        let (client_ws, server_ws) = ws_pair().await;
+        let (client_conn, mut send_request) = h2_connect(client_ws).await;
+        let node = tokio::spawn(async move {
+            let mut conn = server_handshake(server_ws).await.unwrap();
+            conn.accept().await.map(|next| next.is_ok())
+        });
+        let (response, _send) = send_request
+            .send_request(connect_request(&pad), false)
+            .unwrap();
+        let response = response.await.expect("h2 answers the refusal itself");
+        assert_eq!(
+            response.status(),
+            http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(5),
+            end_connection(client_conn, send_request, node),
+        )
+        .await
+        .expect("the node must wind down");
+        assert_ne!(accepted, Some(true), "the node yielded the stream");
+
+        // from the node: the relay must refuse the response
+        let (client_ws, server_ws) = ws_pair().await;
+        let (client_conn, mut send_request) = h2_connect(client_ws).await;
+        let node = tokio::spawn(async move {
+            let mut conn = server_handshake(server_ws).await.unwrap();
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .header("x-pad", "x".repeat(2 * MAX_HEADER_LIST as usize))
+                .body(())
+                .unwrap();
+            // the relay resets the stream on the header list, send_response
+            // itself does not mind
+            let _ = respond.send_response(response, false);
+            drive_until_closed(&mut conn).await;
+        });
+        let (response, _send) = send_request
+            .send_request(connect_request(""), false)
+            .unwrap();
+        response
+            .await
+            .expect_err("the relay must refuse the response");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            end_connection(client_conn, send_request, node),
+        )
+        .await
+        .expect("the node must wind down");
     }
 
     /// The local side's own error comes out of the splice as it went in.
