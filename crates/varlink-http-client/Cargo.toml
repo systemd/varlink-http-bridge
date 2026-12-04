@@ -2,6 +2,7 @@
 name = "varlink-http-client"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 license = "LGPL-2.1-or-later"
 description = "Client side of the varlink-http-bridge: dial a varlink-httpd and get a WebSocket that carries raw varlink"
 

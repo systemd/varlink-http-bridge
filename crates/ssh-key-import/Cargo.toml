@@ -2,6 +2,7 @@
 name = "ssh-key-import"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 license = "LGPL-2.1-or-later"
 
 [dependencies]
