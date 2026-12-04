@@ -526,7 +526,7 @@ use the `import-ssh` subcommand:
 ```console
 $ run0 varlink-httpd import-ssh gh:myuser
 Wrote 3 key(s) to /etc/varlink-httpd/authorized_keys, run with:
-  varlink-httpd --auth=ssh --authorized-keys=/etc/varlink-httpd/authorized_keys
+  varlink-httpd --auth=ssh
 ```
 
 The source can be `gh:<user>` (shorthand for
