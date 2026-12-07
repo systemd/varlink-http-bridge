@@ -71,12 +71,12 @@ impl Client {
         ClientBuilder::default()
     }
 
-    /// The configuration `varlinkctl-http` uses: the trust files from the
-    /// first existing of `$XDG_CONFIG_HOME/varlinkctl-http`,
-    /// `~/.config/varlinkctl-http` and `/etc/varlinkctl-http`, the API key
-    /// from `VARLINK_API_KEY` or the `api-key` file there, and the SSH key
-    /// from `VARLINK_SSH_KEY` or the agent at `SSH_AUTH_SOCK`. See the
-    /// bridge README.
+    /// The configuration `varlinkctl-http` uses: the trust files, each from
+    /// the first of `$XDG_CONFIG_HOME/varlinkctl-http`,
+    /// `~/.config/varlinkctl-http` and `/etc/varlinkctl-http` that has it,
+    /// the API key from `VARLINK_API_KEY` or the `api-key` file there, and
+    /// the SSH key from `VARLINK_SSH_KEY` or the agent at `SSH_AUTH_SOCK`.
+    /// See the bridge README.
     ///
     /// # Errors
     /// Returns an error if the `api-key` file exists but cannot be used,
@@ -195,7 +195,7 @@ impl ClientBuilder {
     /// be combined with [`ServerTrust::Pin`].
     #[must_use]
     pub fn known_hosts(mut self, path: impl Into<PathBuf>) -> Self {
-        self.transport.known_hosts = Some(path.into());
+        self.transport.known_hosts = vec![path.into()];
         self
     }
 
@@ -230,7 +230,7 @@ impl ClientBuilder {
         // Both say which key the server has; refused until there is a use
         // for one overriding the other.
         if matches!(self.transport.server_trust, ServerTrust::Pin(_))
-            && self.transport.known_hosts.is_some()
+            && !self.transport.known_hosts.is_empty()
         {
             bail!("a pinned server key cannot be combined with a known-hosts file");
         }
@@ -404,10 +404,7 @@ mod tests {
             client.transport.server_trust,
             ServerTrust::Ca("/tmp/ca.pem".into())
         );
-        assert_eq!(
-            client.transport.known_hosts.as_deref(),
-            Some("/tmp/kh".as_ref())
-        );
+        assert_eq!(client.transport.known_hosts, [PathBuf::from("/tmp/kh")]);
         assert_eq!(
             client.transport.client_cert.as_ref().map(|c| &c.key),
             Some(&PathBuf::from("/tmp/key.pem"))
@@ -432,7 +429,7 @@ mod tests {
     fn an_empty_builder_is_strict_pki_without_credentials() {
         let client = Client::builder().build().unwrap();
         assert_eq!(client.transport.server_trust, ServerTrust::SystemCas);
-        assert_eq!(client.transport.known_hosts, None);
+        assert_eq!(client.transport.known_hosts, Vec::<PathBuf>::new());
         assert!(client.transport.client_cert.is_none());
         assert!(client.methods.is_empty());
     }

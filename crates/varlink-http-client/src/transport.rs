@@ -16,10 +16,15 @@ use varlink_http_core::url::Url;
 use varlink_http_core::{AsyncStream, BoxedStream, TlsChannelBinding};
 
 use crate::WebSocket;
-use crate::config::{config_dir, config_dirs};
+use crate::config::{config_dirs, find_client_cert, find_config_file};
 use crate::error::NotReached;
 
-/// What `known-hosts` records about a peer.
+/// What `known-hosts` records about a peer, one per line:
+///
+/// ```text
+/// myserver:1031   sha256//SHPiyqubI9L9Nor4n+SKT5CodBou6KDBMeyJlTib/38=
+/// otherhost:1031  ca
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 enum KnownHost {
     /// Pinned public key of a self-signed server. Trust on first use, pin to
@@ -52,18 +57,6 @@ impl std::fmt::Display for KnownHost {
             Self::TrustAuthority => f.write_str("ca"),
         }
     }
-}
-
-/// What is known about each server, one [`KnownHost`] per line:
-///
-/// ```text
-/// myserver:1031   sha256//SHPiyqubI9L9Nor4n+SKT5CodBou6KDBMeyJlTib/38=
-/// otherhost:1031  ca
-/// ```
-fn known_hosts_path() -> Option<PathBuf> {
-    let dirs = config_dirs();
-    let dir = dirs.iter().find(|d| d.is_dir()).or(dirs.first())?;
-    Some(dir.join("known-hosts"))
 }
 
 /// Find the entry for `peer` in the open `known-hosts` file `f`, which the
@@ -104,6 +97,16 @@ fn lookup_known_host(path: &Path, peer: &str) -> Result<Option<KnownHost>> {
     f.lock_shared()
         .with_context(|| format!("locking {}", path.display()))?;
     find_known_host(&mut f, path, peer)
+}
+
+/// Returns what the first of `paths` that knows `peer` records about it.
+fn lookup_known_hosts(paths: &[PathBuf], peer: &str) -> Result<Option<KnownHost>> {
+    for path in paths {
+        if let Some(recorded) = lookup_known_host(path, peer)? {
+            return Ok(Some(recorded));
+        }
+    }
+    Ok(None)
 }
 
 /// Record what `peer` proved on first contact in the `known-hosts` file.
@@ -253,29 +256,26 @@ pub enum ServerTrust {
 pub(crate) struct Transport {
     /// Who may vouch for the server.
     pub(crate) server_trust: ServerTrust,
-    /// The `known-hosts` file for trust on first use of self-signed servers;
-    /// `None` turns that off.
-    pub(crate) known_hosts: Option<PathBuf>,
+    /// The `known-hosts` files for trust on first use of self-signed servers:
+    /// a peer is looked up in each in turn and a new one is recorded in the
+    /// first. Empty turns that off.
+    pub(crate) known_hosts: Vec<PathBuf>,
     /// Presented when set; servers that require mTLS refuse without it.
     pub(crate) client_cert: Option<ClientCert>,
 }
 
 impl Transport {
-    /// The settings from `varlinkctl-http`'s config dir: `server-ca-file`,
+    /// Returns the settings from `varlinkctl-http`'s config dirs: `server-ca-file`,
     /// `client-cert-file` with `client-key-file`, and `known-hosts`, each
     /// used if present.
     pub(crate) fn from_env() -> Self {
-        let dir = config_dir();
-        let file = |name: &str| dir.as_ref().map(|d| d.join(name)).filter(|p| p.exists());
-        let server_trust = file("server-ca-file").map_or(ServerTrust::SystemCas, ServerTrust::Ca);
-        let client_cert = match (file("client-cert-file"), file("client-key-file")) {
-            (Some(cert), Some(key)) => Some(ClientCert { cert, key }),
-            _ => None,
-        };
+        let dirs = config_dirs();
+        let server_trust = find_config_file(&dirs, "server-ca-file")
+            .map_or(ServerTrust::SystemCas, ServerTrust::Ca);
         Self {
             server_trust,
-            known_hosts: known_hosts_path(),
-            client_cert,
+            known_hosts: dirs.iter().map(|d| d.join("known-hosts")).collect(),
+            client_cert: find_client_cert(&dirs),
         }
     }
 
@@ -320,12 +320,13 @@ impl Transport {
         stream: S,
         error_context: &'static str,
     ) -> Result<(BoxedStream, Option<TlsChannelBinding>)> {
-        let tofu = match &self.known_hosts {
-            None => Tofu::Off,
-            Some(path) => match lookup_known_host(path, peer)? {
+        let tofu = if self.known_hosts.is_empty() {
+            Tofu::Off
+        } else {
+            match lookup_known_hosts(&self.known_hosts, peer)? {
                 None => Tofu::FirstContact,
                 Some(recorded) => Tofu::Recorded(recorded),
-            },
+            }
         };
         let first_contact = matches!(tofu, Tofu::FirstContact);
 
@@ -345,7 +346,7 @@ impl Transport {
             })?;
 
         if first_contact
-            && let Some(known_hosts) = &self.known_hosts
+            && let Some(known_hosts) = self.known_hosts.first()
             && let Some(cert) = tls::peer_certificate(&tls_stream)
         {
             let observed = if validated {
@@ -535,6 +536,37 @@ mod pin_tests {
         );
         // a different port is a different peer
         assert_eq!(lookup_known_host(&path, "a:1032").unwrap(), None);
+    }
+
+    #[test]
+    fn a_peer_is_looked_up_in_each_file_and_recorded_in_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user/known-hosts");
+        let system = tmp.path().join("system/known-hosts");
+        std::fs::create_dir(tmp.path().join("system")).unwrap();
+        std::fs::write(&system, "a:1031\tsha256//SYSTEM=\nb:1031\tca\n").unwrap();
+        let paths = [user, system.clone()];
+        let pin = |s: &str| KnownHost::Pin(s.to_string());
+
+        assert_eq!(
+            lookup_known_hosts(&paths, "a:1031").unwrap(),
+            Some(pin("SYSTEM="))
+        );
+        assert_eq!(lookup_known_hosts(&paths, "c:1031").unwrap(), None);
+
+        record_known_host(&paths[0], "a:1031", &pin("USER=")).unwrap();
+        assert_eq!(
+            lookup_known_hosts(&paths, "a:1031").unwrap(),
+            Some(pin("USER="))
+        );
+        assert_eq!(
+            lookup_known_hosts(&paths, "b:1031").unwrap(),
+            Some(KnownHost::TrustAuthority)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&system).unwrap(),
+            "a:1031\tsha256//SYSTEM=\nb:1031\tca\n"
+        );
     }
 
     #[test]
