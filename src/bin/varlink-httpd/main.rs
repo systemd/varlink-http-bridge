@@ -1637,9 +1637,38 @@ impl std::str::FromStr for BindAddr {
     }
 }
 
+/// What `--bind=` asks for.
+#[derive(Debug)]
+enum Binds {
+    /// No `--bind=` was given.
+    Default,
+    /// `--bind=none`, no listener of our own.
+    None,
+    /// The addresses given.
+    Addrs(Vec<BindAddr>),
+}
+
+impl Binds {
+    /// Returns the addresses to bind. Without `--bind=` that is the default,
+    /// which `insecure` narrows to localhost.
+    fn addrs(self, insecure: bool) -> anyhow::Result<Vec<BindAddr>> {
+        match self {
+            Self::Default => {
+                let (bind, note) = default_bind(insecure);
+                if let Some(note) = note {
+                    warn!("{note}");
+                }
+                Ok(vec![bind.parse()?])
+            }
+            Self::None => Ok(Vec::new()),
+            Self::Addrs(addrs) => Ok(addrs),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BridgeCli {
-    binds: Vec<BindAddr>,
+    binds: Binds,
     varlink_sockets_path: String,
     /// The pairs from `--cert=`/`--key=`, empty if none were given.
     certs: Vec<tls::ServerCert>,
@@ -1823,23 +1852,22 @@ fn parse_cli(mut parser: lexopt::Parser) -> anyhow::Result<Command> {
         }
     }
 
-    let bind_none = bind_strs.iter().any(|s| s == "none");
-    if bind_none && bind_strs.len() > 1 {
-        bail!("--bind=none cannot be combined with other --bind addresses");
-    }
-    if bind_none {
-        bind_strs.clear();
-    } else if bind_strs.is_empty() {
-        let (bind, note) = default_bind(insecure);
-        if let Some(note) = note {
-            warn!("{note}");
+    // the default is only known once we see whether systemd passed sockets
+    let binds = if bind_strs.is_empty() {
+        Binds::Default
+    } else if bind_strs.iter().any(|s| s == "none") {
+        if bind_strs.len() > 1 {
+            bail!("--bind=none cannot be combined with other --bind addresses");
         }
-        bind_strs.push(bind);
-    }
-    let binds: Vec<BindAddr> = bind_strs
-        .iter()
-        .map(|s| s.parse())
-        .collect::<Result<_, _>>()?;
+        Binds::None
+    } else {
+        Binds::Addrs(
+            bind_strs
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?,
+        )
+    };
 
     let require_mtls = require_mtls || trust.is_some();
 
@@ -2206,10 +2234,11 @@ async fn main() -> anyhow::Result<()> {
     if listeners.is_empty() {
         // No socket activation: bind explicitly based on --bind (or
         // default); --bind=none leaves the list empty on purpose
-        if cli.binds.is_empty() && cli.relay.is_none() {
+        let binds = cli.binds.addrs(cli.insecure)?;
+        if binds.is_empty() && cli.relay.is_none() {
             bail!("--bind=none without --relay= or socket activation leaves nothing to serve");
         }
-        for bind in cli.binds {
+        for bind in binds {
             let listener = listener_from_bind_addr(bind).await?;
             listeners.push((listener, tls_config.clone()));
         }

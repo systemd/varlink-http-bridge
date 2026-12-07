@@ -2261,6 +2261,52 @@ fn test_default_bind_authenticated_is_wildcard() {
     assert_eq!(note, None);
 }
 
+/// Parses `args` as the command line of the bridge and returns its `--bind=`.
+fn parse_binds(args: &[&str]) -> anyhow::Result<Binds> {
+    let parser = lexopt::Parser::from_args(args.iter().copied());
+    let Command::Bridge(cli) = crate::parse_cli(parser)? else {
+        panic!("{args:?} must select the bridge");
+    };
+    Ok(cli.binds)
+}
+
+#[test]
+fn test_cli_binds() {
+    assert!(matches!(parse_binds(&["--insecure"]), Ok(Binds::Default)));
+    assert!(matches!(
+        parse_binds(&["--insecure", "--bind=none"]),
+        Ok(Binds::None)
+    ));
+    let binds = parse_binds(&["--insecure", "--bind=[::1]:1", "--bind=vsock::2"]).unwrap();
+    assert!(
+        matches!(
+            &binds,
+            Binds::Addrs(addrs) if matches!(
+                addrs.as_slice(),
+                [BindAddr::Tcp(tcp), BindAddr::Vsock { port: 2, .. }] if tcp == "[::1]:1"
+            )
+        ),
+        "unexpected binds: {binds:?}"
+    );
+    let err = parse_binds(&["--insecure", "--bind=none", "--bind=[::1]:1"]).unwrap_err();
+    assert!(err.to_string().contains("--bind=none cannot be combined"));
+}
+
+#[test]
+fn test_binds_default_follows_insecure() {
+    for (insecure, expected) in [(true, "127.0.0.1"), (false, "0.0.0.0")] {
+        let addrs = Binds::Default.addrs(insecure).unwrap();
+        assert!(
+            matches!(
+                addrs.as_slice(),
+                [BindAddr::Tcp(tcp)] if *tcp == format!("{expected}:{DEFAULT_PORT}")
+            ),
+            "insecure={insecure}: {addrs:?}"
+        );
+    }
+    assert!(Binds::None.addrs(true).unwrap().is_empty());
+}
+
 #[test]
 fn test_bind_addr_parse_defaults() {
     // "vsock" and "vsock:" both mean CID_ANY + default port
@@ -2454,7 +2500,7 @@ fn cli_looking_up_credentials(
     authorized_keys: Option<&str>,
 ) -> crate::BridgeCli {
     crate::BridgeCli {
-        binds: Vec::new(),
+        binds: Binds::Default,
         varlink_sockets_path: String::new(),
         certs: Vec::new(),
         trust: None,
