@@ -135,7 +135,8 @@ impl Acceptor {
     /// Loads the PEM certificate chain and key of each of `certs`. Each
     /// handshake presents the one the client's signature algorithms allow.
     /// With `require_client_cert` a handshake only succeeds for a client
-    /// certificate that the CAs passed to [`Acceptor::accept`] vouch for.
+    /// certificate that the CAs passed to [`Acceptor::accept`] vouch for,
+    /// and no session can be resumed.
     ///
     /// # Errors
     /// Returns an error if `certs` is empty, a pair cannot be loaded or does
@@ -188,6 +189,12 @@ impl Acceptor {
         }
         if require_client_cert {
             builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+            // OpenSSL fails a resuming client without a session id context,
+            // and with one it would not check the client certificate again
+            // https://docs.openssl.org/3.5/man3/SSL_CTX_set_num_tickets/
+            builder
+                .set_num_tickets(0)
+                .context("disabling session tickets")?;
         }
         Ok(Self(builder.build()))
     }
@@ -796,6 +803,71 @@ mod tests {
                 "reject={reject}: the server must only see our certificate when we accept it"
             );
         }
+    }
+
+    /// Returns how many sessions `acceptor` hands a client for resumption.
+    /// `client` is the certificate the client presents and the CA to verify
+    /// it against.
+    async fn sessions_handed_out(acceptor: &Acceptor, client: Option<(&Identity, &X509)>) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let acceptor = acceptor.clone();
+        let cas = client.map(|(_, ca)| vec![Certificate(ca.clone())]);
+        let server =
+            tokio::spawn(async move { acceptor.accept(cas.as_deref(), theirs).await.map(drop) });
+
+        let sessions = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        if let Some(((cert, key), _)) = client {
+            connector.set_certificate(cert).unwrap();
+            connector.set_private_key(key).unwrap();
+        }
+        connector.set_session_cache_mode(
+            openssl::ssl::SslSessionCacheMode::CLIENT
+                | openssl::ssl::SslSessionCacheMode::NO_INTERNAL,
+        );
+        let seen = std::sync::Arc::clone(&sessions);
+        connector.set_new_session_callback(move |_, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let ssl = connector
+            .build()
+            .configure()
+            .unwrap()
+            .verify_hostname(false)
+            .into_ssl("srv")
+            .unwrap();
+        let mut tls = tokio_openssl::SslStream::new(ssl, ours).unwrap();
+        Pin::new(&mut tls).connect().await.unwrap();
+        // the sessions arrive after the handshake
+        let _ = tokio::io::AsyncReadExt::read(&mut tls, &mut [0u8; 1]).await;
+        server
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("server side of the handshake failed: {e:#}"));
+        sessions.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn hands_out_no_session_when_it_requires_a_client_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = write_server_cert(dir.path(), "srv", &identity("srv", None));
+        let ca = identity("client-ca", None);
+        let client = identity("cli", Some(&ca));
+
+        let plain = Acceptor::new(std::slice::from_ref(&server), false).unwrap();
+        assert!(
+            sessions_handed_out(&plain, None).await > 0,
+            "without client certificates a session can be resumed"
+        );
+        let mtls = Acceptor::new(std::slice::from_ref(&server), true).unwrap();
+        assert_eq!(
+            sessions_handed_out(&mtls, Some((&client, &ca.0))).await,
+            0,
+            "a resumed session would skip the client certificate check"
+        );
     }
 
     #[test]
