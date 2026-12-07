@@ -32,6 +32,16 @@ jobs:
       - uses: extractions/setup-just@v4
       - run: just test
 
+  # The client crate is used from macOS too, the daemons are Linux only.
+  #
+  # TODO: also run clippy on it here.
+  client-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p varlink-http-client
+      - run: cargo test --locked -p varlink-http-core mptcp
+
   rpm:
     runs-on: ubuntu-latest
     steps:
