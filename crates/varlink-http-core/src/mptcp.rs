@@ -5,11 +5,14 @@
 //! between cellular networks. The kernel falls back to plain TCP on the
 //! wire when the peer or a middlebox does not speak MPTCP, see
 //! <https://www.kernel.org/doc/html/latest/networking/mptcp.html>
+//!
+//! MPTCP is Linux only, elsewhere these are plain TCP sockets.
 
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 
+#[cfg(target_os = "linux")]
 use rustix::net::{AddressFamily, SocketFlags, SocketType, ipproto};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, ToSocketAddrs, lookup_host};
 
@@ -18,6 +21,7 @@ const BACKLOG: u32 = 1024;
 
 /// Opens a non-blocking stream socket for `addr`'s family, MPTCP where
 /// the kernel offers it and `usable` accepts the socket, TCP otherwise.
+#[cfg(target_os = "linux")]
 fn socket(
     addr: SocketAddr,
     usable: impl Fn(&OwnedFd) -> anyhow::Result<()>,
@@ -46,6 +50,26 @@ fn socket(
             log::debug!("MPTCP is not usable ({e:#}), using TCP");
             open(ipproto::TCP)
         })?;
+    Ok(TcpSocket::from_std_stream(fd.into()))
+}
+
+/// Opens a non-blocking TCP stream socket for `addr`'s family that
+/// `usable` accepts.
+#[cfg(not(target_os = "linux"))]
+fn socket(
+    addr: SocketAddr,
+    usable: impl Fn(&OwnedFd) -> anyhow::Result<()>,
+) -> io::Result<TcpSocket> {
+    // socket2 rather than rustix: where there is no SOCK_CLOEXEC, as on
+    // macOS, it sets close-on-exec right after creating the socket
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_nonblocking(true)?;
+    let fd = OwnedFd::from(socket);
+    usable(&fd).map_err(io::Error::other)?;
     Ok(TcpSocket::from_std_stream(fd.into()))
 }
 
@@ -104,14 +128,18 @@ pub async fn bind(addr: impl ToSocketAddrs) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use rustix::net::ipproto;
     use rustix::net::sockopt;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(target_os = "linux")]
     fn kernel_has_mptcp() -> bool {
         std::fs::read_to_string("/proc/sys/net/mptcp/enabled").is_ok_and(|s| s.trim() == "1")
     }
 
+    #[cfg(target_os = "linux")]
     fn protocol_of(fd: &impl rustix::fd::AsFd) -> rustix::net::Protocol {
         sockopt::socket_protocol(fd).unwrap().unwrap()
     }
@@ -129,6 +157,7 @@ mod tests {
         bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn connects_over_mptcp_or_falls_back_to_tcp() {
         let listener = bind("127.0.0.1:0").await.unwrap();
@@ -145,6 +174,7 @@ mod tests {
         assert_eq!(protocol_of(&server), expected);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn falls_back_to_tcp_when_mptcp_rejects_our_options() {
         let addr = "127.0.0.1:0".parse().unwrap();
