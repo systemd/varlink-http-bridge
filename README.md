@@ -297,6 +297,11 @@ If both are enabled, systemd passes two fds to the service on activation.
 The daemon starts on demand when the first connection arrives
 and listens on boths sockets, regardless of which connection came first.
 
+With socket activation the socket units decide where the daemon
+listens. An address given with `--bind=` would be ignored, so the
+daemon refuses to start with one. Change `ListenStream=` with a
+drop-in for the socket unit instead.
+
 The daemon binary and unit files can be installed with `just install_server`.
 
 After installation, enable with:

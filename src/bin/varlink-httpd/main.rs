@@ -1664,6 +1664,18 @@ impl Binds {
             Self::Addrs(addrs) => Ok(addrs),
         }
     }
+
+    /// Fails if `--bind=` gave addresses. Call it when systemd passed the
+    /// sockets to serve.
+    fn check_socket_activated(&self) -> anyhow::Result<()> {
+        if matches!(self, Self::Addrs(_)) {
+            bail!(
+                "--bind= can't be combined with socket activation, the sockets \
+                 from systemd are served: change ListenStream= in the socket unit"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -1705,7 +1717,8 @@ fn print_help() {
                                             127.0.0.1:{DEFAULT_PORT} with --insecure)
                                             use vsock::PORT for vsock (e.g. vsock::{DEFAULT_PORT})
                                             use none to serve only via --relay
-                                            or socket activation
+                                            or socket activation; an address is
+                                            refused with socket activation
           --auth=MECHANISMS                 comma-separated per-request authentication
                                             ({auth}); required unless --insecure.
                                             mTLS is enabled separately and applies
@@ -2243,6 +2256,7 @@ async fn main() -> anyhow::Result<()> {
             listeners.push((listener, tls_config.clone()));
         }
     } else {
+        cli.binds.check_socket_activated()?;
         eprintln!("Varlink proxy started (socket-activated)");
     }
 

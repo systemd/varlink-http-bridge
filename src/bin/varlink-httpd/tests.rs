@@ -2308,6 +2308,20 @@ fn test_binds_default_follows_insecure() {
 }
 
 #[test]
+fn test_binds_refuses_addresses_with_socket_activation() {
+    let addrs = Binds::Addrs(vec![BindAddr::Tcp("127.0.0.1:1031".into())]);
+    let err = addrs.check_socket_activated().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "--bind= can't be combined with socket activation, the sockets \
+         from systemd are served: change ListenStream= in the socket unit"
+    );
+    // neither of these names an address that would be ignored
+    Binds::Default.check_socket_activated().unwrap();
+    Binds::None.check_socket_activated().unwrap();
+}
+
+#[test]
 fn test_bind_addr_parse_defaults() {
     // "vsock" and "vsock:" both mean CID_ANY + default port
     for input in ["vsock", "vsock:"] {
