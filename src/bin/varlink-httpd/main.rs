@@ -76,7 +76,8 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        error!("{}", self.message);
+        // the message quotes the request
+        error!("{:?}", self.message);
         let body = axum::Json(json!({ "error": self.message }));
         (self.status, body).into_response()
     }
