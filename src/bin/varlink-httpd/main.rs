@@ -1484,6 +1484,27 @@ fn listener_from_activated_fd(
     }
 }
 
+/// Fails if `listener`, a socket from systemd, would serve `--insecure` to
+/// the network.
+fn check_insecure_activated(listener: &Transport) -> anyhow::Result<()> {
+    // plain vsock stays, it only reaches the host of the VM
+    let Transport::Tcp(tcp) = listener else {
+        return Ok(());
+    };
+    let addr = tcp
+        .local_addr()
+        .context("reading the address of the socket from systemd")?;
+    if !addr.ip().to_canonical().is_loopback() {
+        bail!(
+            "--insecure serves plain HTTP without authentication and the socket \
+             from systemd listens on {addr}: make it ListenStream=127.0.0.1:{} in \
+             the socket unit, or run without socket activation and pass --bind={addr}",
+            addr.port()
+        );
+    }
+    Ok(())
+}
+
 /// Create a [`Transport`] from an explicit `--bind` address.
 async fn listener_from_bind_addr(bind: BindAddr) -> anyhow::Result<Transport> {
     match bind {
@@ -1746,7 +1767,8 @@ fn print_help() {
           --insecure                        run over plain HTTP without any
                                             authentication (DANGEROUS); listens
                                             on localhost only unless --bind= says
-                                            otherwise
+                                            otherwise; with socket activation
+                                            the TCP sockets must be on localhost
           --relay=URL                       additionally serve through a
                                             varlink-relayd tunnel; ws://HOST[:PORT]
                                             or wss://HOST[:PORT]; TLS only, refused
@@ -2257,6 +2279,11 @@ async fn main() -> anyhow::Result<()> {
         }
     } else {
         cli.binds.check_socket_activated()?;
+        if cli.insecure {
+            for (listener, _) in &listeners {
+                check_insecure_activated(listener)?;
+            }
+        }
         eprintln!("Varlink proxy started (socket-activated)");
     }
 

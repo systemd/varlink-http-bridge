@@ -2321,6 +2321,48 @@ fn test_binds_refuses_addresses_with_socket_activation() {
     Binds::None.check_socket_activated().unwrap();
 }
 
+/// Returns a TCP listener on `addr`, the way systemd would pass it.
+fn activated_tcp(addr: &str) -> Transport {
+    let fd = OwnedFd::from(std::net::TcpListener::bind(addr).unwrap());
+    crate::listener_from_activated_fd(fd, None).unwrap().0
+}
+
+#[tokio::test]
+async fn test_insecure_refuses_an_activated_socket_on_the_network() {
+    for addr in ["0.0.0.0:0", "[::]:0"] {
+        let listener = activated_tcp(addr);
+        let err = crate::check_insecure_activated(&listener).unwrap_err();
+        let on = listener.to_string();
+        let port = on.rsplit(':').next().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "--insecure serves plain HTTP without authentication and the socket \
+                 from systemd listens on {on}: make it ListenStream=127.0.0.1:{port} in \
+                 the socket unit, or run without socket activation and pass --bind={on}"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_insecure_serves_an_activated_socket_on_localhost() {
+    for addr in ["127.0.0.1:0", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
+        crate::check_insecure_activated(&activated_tcp(addr))
+            .unwrap_or_else(|e| panic!("{addr} must be served: {e:#}"));
+    }
+}
+
+#[tokio::test]
+async fn test_insecure_serves_an_activated_vsock_socket() {
+    let Ok(vsock) = VsockListener::bind(tokio_vsock::VsockAddr::new(vsock::VMADDR_CID_ANY, 0))
+    else {
+        eprintln!("skipping: no vsock on this machine");
+        return;
+    };
+    crate::check_insecure_activated(&Transport::Vsock(vsock)).unwrap();
+}
+
 #[test]
 fn test_bind_addr_parse_defaults() {
     // "vsock" and "vsock:" both mean CID_ANY + default port

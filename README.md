@@ -302,6 +302,13 @@ listens. An address given with `--bind=` would be ignored, so the
 daemon refuses to start with one. Change `ListenStream=` with a
 drop-in for the socket unit instead.
 
+`--insecure` is refused when a TCP socket from systemd listens on
+anything but localhost, as the shipped `varlink-httpd.socket` does.
+Nothing authenticates the client then, so the address has to be
+`ListenStream=127.0.0.1:1031`, or the daemon runs without socket
+activation and gets the address with `--bind=`. The vsock socket is
+served as it only reaches the host of the VM.
+
 The daemon binary and unit files can be installed with `just install_server`.
 
 After installation, enable with:
