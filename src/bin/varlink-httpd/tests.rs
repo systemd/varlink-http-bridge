@@ -1452,7 +1452,7 @@ async fn test_mtls_accepts_client_cert_and_rejects_without() {
     assert!(
         logs.iter()
             .any(|msg| msg.contains("[INFO] New TLS connection from")
-                && msg.contains("client cert: CN=test-client")),
+                && msg.contains("client cert: CN=\"test-client\"")),
         "expected mTLS connection log with client cert subject, got: {logs:?}"
     );
 }
@@ -2005,7 +2005,7 @@ fn test_certificate_subject() {
     let pki = make_test_pki();
     let pem = std::fs::read(&pki.client_cert_path).unwrap();
     let subject = tls::Certificate::from_pem_bundle(&pem).unwrap()[0].subject();
-    assert_eq!(subject, "CN=test-client");
+    assert_eq!(subject, r#"CN="test-client""#);
 }
 
 #[test_with::executable(openssl)]
@@ -2030,7 +2030,7 @@ fn test_certificate_subject_multiple_fields() {
 
     let pem = std::fs::read(d.join("cert.pem")).unwrap();
     let subject = tls::Certificate::from_pem_bundle(&pem).unwrap()[0].subject();
-    assert_eq!(subject, "O=TestOrg, CN=multi-field");
+    assert_eq!(subject, r#"O="TestOrg", CN="multi-field""#);
 }
 
 // --- ML-DSA with operator-supplied certificates ---

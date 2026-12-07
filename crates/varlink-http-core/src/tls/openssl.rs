@@ -64,7 +64,8 @@ impl Certificate {
             .is_ok_and(std::cmp::Ordering::is_eq)
     }
 
-    /// Returns the subject as text, like `CN=host, O=org`.
+    /// Returns the subject as text, like `CN="host", O="org"`. The values
+    /// are quoted and escaped, so the text is safe to log.
     #[must_use]
     pub fn subject(&self) -> String {
         self.0
@@ -73,7 +74,9 @@ impl Certificate {
             .filter_map(|e| {
                 let obj = e.object().nid().short_name().ok()?;
                 let val = e.data().to_string().ok()?;
-                Some(format!("{obj}={val}"))
+                // the peer picks the value: unescaped, a newline in it
+                // would start a log line of its own
+                Some(format!("{obj}={val:?}"))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -791,6 +794,20 @@ mod tests {
                 !reject,
                 "reject={reject}: the server must only see our certificate when we accept it"
             );
+        }
+    }
+
+    #[test]
+    fn subject_escapes_what_the_certificate_says() {
+        for (cn, expected) in [
+            ("host", r#"CN="host""#),
+            ("caf\u{e9}", "CN=\"caf\u{e9}\""),
+            ("a\n2026 INFO forged", r#"CN="a\n2026 INFO forged""#),
+            ("a\0b", r#"CN="a\0b""#),
+            (r#"a", O="admin"#, r#"CN="a\", O=\"admin""#),
+        ] {
+            let subject = Certificate(identity(cn, None).0).subject();
+            assert_eq!(subject, expected, "subject of a certificate for {cn:?}");
         }
     }
 
