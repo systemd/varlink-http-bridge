@@ -480,6 +480,29 @@ $ VARLINK_BRIDGE_URL=https://myhost:1031/ws/services/io.systemd.Hostname \
     io.systemd.Hostname.Describe '{}'
 ```
 
+#### OpenSSL configuration
+
+TLS settings the bridge and `varlinkctl-http` do not set themselves,
+such as key exchange groups and signature algorithms, can be tuned with
+an OpenSSL configuration file (see `config(5)` and `SSL_CONF_cmd(3)`)
+named in `$OPENSSL_CONF`. For example, to refuse peers without
+post-quantum key exchange:
+
+```ini
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = tls_defaults
+
+[tls_defaults]
+Groups = X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:MLKEM1024
+```
+
+OpenSSL silently ignores a setting it cannot parse, so check the result.
+
 ### SSH key authentication
 
 The bridge can authenticate requests using SSH public keys. If you
