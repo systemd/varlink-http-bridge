@@ -268,15 +268,18 @@ impl Transport {
     /// Returns the settings from `varlinkctl-http`'s config dirs: `server-ca-file`,
     /// `client-cert-file` with `client-key-file`, and `known-hosts`, each
     /// used if present.
-    pub(crate) fn from_env() -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if it cannot tell whether a file is there.
+    pub(crate) fn from_env() -> Result<Self> {
         let dirs = config_dirs();
-        let server_trust = find_config_file(&dirs, "server-ca-file")
+        let server_trust = find_config_file(&dirs, "server-ca-file")?
             .map_or(ServerTrust::SystemCas, ServerTrust::Ca);
-        Self {
+        Ok(Self {
             server_trust,
             known_hosts: dirs.iter().map(|d| d.join("known-hosts")).collect(),
-            client_cert: find_client_cert(&dirs),
-        }
+            client_cert: find_client_cert(&dirs)?,
+        })
     }
 
     /// Returns a TLS connector for this transport. If the server certificate is

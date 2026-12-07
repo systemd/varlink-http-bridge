@@ -467,6 +467,8 @@ and a new one is recorded in the first directory.
 
 Without a `server-ca-file` the system CAs are used. If present, it
 is the exclusive trust anchor and system CAs are no longer consulted.
+A file that is there but cannot be read is an error, the client does
+not carry on without it.
 
 A certificate that validates against the configured CA is accepted as-is;
 a self-signed one is pinned in `known-hosts` instead, learned on first
