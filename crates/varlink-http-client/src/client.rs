@@ -80,8 +80,9 @@ impl Client {
     ///
     /// # Errors
     /// Returns an error if the `api-key` file exists but cannot be used,
-    /// e.g. because it is readable by others, or if it cannot tell whether
-    /// a config file is there.
+    /// e.g. because it is readable by others, if the client certificate
+    /// or its key is missing, or if it cannot tell whether a config file
+    /// is there.
     pub fn from_env() -> Result<Self, Error> {
         let mut auths = Vec::new();
         auths.extend(crate::api_key_client::auth_from_env().map_err(Error::config)?);

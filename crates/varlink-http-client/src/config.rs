@@ -5,7 +5,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use varlink_http_core::tls::ClientCert;
 
 /// Candidate client configuration directories, most specific first:
@@ -62,13 +62,17 @@ pub(crate) fn config_file(name: &str) -> Result<Option<PathBuf>> {
 /// has one, with the key from the same directory.
 ///
 /// # Errors
-/// Returns an error if it cannot tell whether a file is there.
+/// Returns an error if a directory has only one of the two, or if it
+/// cannot tell whether a file is there.
 pub(crate) fn find_client_cert(dirs: &[PathBuf]) -> Result<Option<ClientCert>> {
     for dir in dirs {
         let cert = config_file_in(dir, "client-cert-file")?;
         let key = config_file_in(dir, "client-key-file")?;
-        if let (Some(cert), Some(key)) = (cert, key) {
-            return Ok(Some(ClientCert { cert, key }));
+        match (cert, key) {
+            (Some(cert), Some(key)) => return Ok(Some(ClientCert { cert, key })),
+            (Some(cert), None) => bail!("{} has no client-key-file next to it", cert.display()),
+            (None, Some(key)) => bail!("{} has no client-cert-file next to it", key.display()),
+            (None, None) => {}
         }
     }
     Ok(None)
@@ -146,11 +150,28 @@ mod tests {
     }
 
     #[test]
+    fn test_find_client_cert_refuses_half_a_pair() {
+        for (half, missing) in [
+            ("client-cert-file", "client-key-file"),
+            ("client-key-file", "client-cert-file"),
+        ] {
+            let (_tmp, dirs) =
+                config_dirs_with(&[&[half], &["client-cert-file", "client-key-file"]]);
+            let err = find_client_cert(&dirs).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "{} has no {missing} next to it",
+                    dirs[0].join(half).display()
+                )
+            );
+        }
+    }
+
+    #[test]
     fn test_find_client_cert_takes_cert_and_key_from_one_dir() {
-        let (_tmp, dirs) = config_dirs_with(&[
-            &["client-key-file"],
-            &["client-cert-file", "client-key-file"],
-        ]);
+        let (_tmp, dirs) =
+            config_dirs_with(&[&["known-hosts"], &["client-cert-file", "client-key-file"]]);
         let found = find_client_cert(&dirs).unwrap().unwrap();
         assert_eq!(found.cert, dirs[1].join("client-cert-file"));
         assert_eq!(found.key, dirs[1].join("client-key-file"));

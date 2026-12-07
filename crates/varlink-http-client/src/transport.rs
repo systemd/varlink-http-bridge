@@ -270,7 +270,8 @@ impl Transport {
     /// used if present.
     ///
     /// # Errors
-    /// Returns an error if it cannot tell whether a file is there.
+    /// Returns an error if the client certificate or its key is missing,
+    /// or if it cannot tell whether a file is there.
     pub(crate) fn from_env() -> Result<Self> {
         let dirs = config_dirs();
         let server_trust = find_config_file(&dirs, "server-ca-file")?
