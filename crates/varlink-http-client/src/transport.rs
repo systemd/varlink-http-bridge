@@ -408,15 +408,14 @@ impl Transport {
         &self,
         url: &str,
     ) -> Result<(BoxedStream, String, Option<TlsChannelBinding>)> {
-        let ws_url = if let Some(rest) = url.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            format!("ws://{rest}")
-        } else {
-            url.to_string()
+        let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+        let (ws_scheme, use_tls) = match scheme {
+            "https" | "wss" => ("wss", true),
+            "http" | "ws" => ("ws", false),
+            _ => anyhow::bail!("unsupported scheme in URL {url}"),
         };
+        let ws_url = format!("{ws_scheme}://{rest}");
         let uri: tungstenite::http::Uri = ws_url.parse().context("invalid WebSocket URL")?;
-        let use_tls = uri.scheme_str() == Some("wss");
         let host = uri.host().context("URL has no host")?;
         // Uri::host() keeps the brackets on IPv6 literals ("[::1]") but
         // TcpStream::connect and TLS verification need the bare address
@@ -941,6 +940,16 @@ mod tests {
         assert!(parse_vsock_url("http://localhost").is_err());
         assert!(parse_vsock_url("vsock://notanumber:1031/path").is_err());
         assert!(parse_vsock_url("vsock://2:notaport/path").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_connect_refuses_an_unknown_scheme() {
+        for url in ["ftp://127.0.0.1:1/", "HTTPS://127.0.0.1:1/", "127.0.0.1:1"] {
+            let Err(err) = Transport::default().connect(url).await else {
+                panic!("connected to {url}");
+            };
+            assert_eq!(err.to_string(), format!("unsupported scheme in URL {url}"));
+        }
     }
 
     #[cfg(feature = "sshauth")]
