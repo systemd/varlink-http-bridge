@@ -61,7 +61,8 @@ lexopt = "0.3"
 # not using full regex as it adds more bloat and our requirements are minimal
 regex-lite = "0.1"
 listenfd = "1.0.2"
-tokio-tungstenite = "0.30"
+# the version axum uses, a newer one is a second copy of the WebSocket code
+tokio-tungstenite = "0.29"
 data-encoding = "2"
 futures-util = { version = "0.3", features = ["sink"] }
 bytes = "1"
