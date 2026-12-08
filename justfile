@@ -29,7 +29,7 @@ install_config:
 build profile:
 	cargo build --profile {{profile}} --locked
 
-check: (check_binary_size srv_binary srv_max_size) (check_binary_size helper_binary helper_max_size) (check_binary_size relay_binary relay_max_size)
+check: (check_binary_size srv_binary srv_max_size) (check_binary_size helper_binary helper_max_size) (check_binary_size relay_binary relay_max_size) check_duplicated_crates
 	cargo fmt --check
 	cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings
 	# without default features we catch misplaced cfg(feature) attribute
@@ -61,6 +61,26 @@ check_binary_size binary max_size: (build "release")
 	echo "release {{binary}}: ${cur_size_kb}KB / ${max_size_kb}KB"
 	if [ "$cur_size_kb" -gt "$max_size_kb" ]; then
 	  echo "ERROR: release {{binary}} exceeds limit"
+	  exit 1
+	fi
+
+# a second version of a crate is a second copy of its code in our binaries,
+# and its types do not match the ones of the first
+[private]
+[script]
+check_duplicated_crates:
+	duplicated=$(cargo tree --workspace --locked --edges normal --duplicates --depth 0 --prefix none \
+	  | awk 'NF { print $1, $2 }' | sort -u | cut -d' ' -f1 | uniq -d)
+	known=$(sed 's/#.*//' duplicated-crates.txt | awk 'NF { print $1 }' | sort)
+	new=$(echo "$duplicated" | grep -vxF "$known" || true)
+	gone=$(echo "$known" | grep -vxF "$duplicated" || true)
+	if [ -n "$new" ]; then
+	  echo "ERROR: more than one version in the dependency tree of:" $new
+	  echo "see cargo tree --duplicates, fix it or add it to duplicated-crates.txt"
+	  exit 1
+	fi
+	if [ -n "$gone" ]; then
+	  echo "ERROR: no longer duplicated, remove from duplicated-crates.txt:" $gone
 	  exit 1
 	fi
 

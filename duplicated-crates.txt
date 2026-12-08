@@ -1,0 +1,15 @@
+# Crates that are in our dependency tree in more than one version, `just check`
+# fails for any other. One per line, with the reason.
+
+# axum and sshauth are on 0.22, ureq on 0.23
+base64
+# ssh-key 0.6 and p256 use the previous generation of the RustCrypto crates,
+# ureq the current one
+der
+pem-rfc7468
+# ssh-key 0.6 and p256 need rand_core 0.6, tungstenite the rand 0.9 line
+getrandom
+rand_core
+# only used at build time by derive macros, not in our binaries: serde_derive
+# and tokio-macros use syn 3, openssl-macros and async-stream-impl still 2
+syn
