@@ -14,5 +14,5 @@ pub use varlink_http_core::sshauth_token;
 pub use varlink_http_core::{
     AsyncStream, BoxedStream, DEFAULT_PORT, TLS_CHANNEL_BINDING_LABEL, TLS_CHANNEL_BINDING_LEN,
     TlsChannelBinding, mptcp, parse_vsock_cid_port, secret_file, set_tcp_keepalive_and_nodelay,
-    tls, ws,
+    tls, url, ws,
 };
