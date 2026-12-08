@@ -28,6 +28,11 @@ Release notes for operators and users of the clients, newest first.
   `varlink-httpd.tls.certificate.<name>` and `varlink-httpd.tls.key.<name>`.
   A credentials directory that cannot be listed now stops startup.
 
+* `--bind=` of `varlink-httpd` takes a vsock address only as
+  `vsock::PORT` or `vsock:CID:PORT`, like `ListenStream=` in systemd. The
+  short forms `vsock`, `vsock:` and `vsock:PORT` are gone, write
+  `--bind=vsock::1031` instead of `--bind=vsock`.
+
 ### Other changes
 
 * `varlink-httpd` and `varlink-relayd` accept several `--cert`/`--key`

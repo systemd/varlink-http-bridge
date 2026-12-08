@@ -705,7 +705,7 @@ TLS and reaches only an `--insecure` server.
 
 ```console
 # Server (inside the guest):
-$ varlink-httpd --auth=ssh --bind=vsock --authorized-keys ~/.ssh/authorized_keys
+$ varlink-httpd --auth=ssh --bind=vsock::1031 --authorized-keys ~/.ssh/authorized_keys
 
 # Client (on the host):
 $ varlinkctl call vsock+tls://3/ws/services/io.systemd.Hostname \
@@ -721,7 +721,7 @@ See the installation instructions above.)
 Server (inside the guest):
 
 ```console
-$ varlink-httpd --auth=none --bind=vsock \
+$ varlink-httpd --auth=none --bind=vsock::1031 \
     --cert=server.pem --key=server-key.pem --trust=ca.pem
 ```
 
