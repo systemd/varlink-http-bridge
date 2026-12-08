@@ -305,9 +305,9 @@ async fn list_ssh_keys(key_path: Option<&str>, auth_sock: Option<&str>) -> Resul
 
         let mut keys = Vec::new();
         for k in all_keys {
-            if matches!(k.algorithm(), ssh_key::Algorithm::Rsa { .. }) {
+            if let Err(e) = ssh_key_import::check_algorithm(&k.algorithm()) {
                 warn!(
-                    "skipping RSA key {} ({}): RSA signing is not supported, use Ed25519 or ECDSA",
+                    "skipping key {} ({}): {e:#}",
                     k.fingerprint(ssh_key::HashAlg::Sha256),
                     k.comment(),
                 );
@@ -359,7 +359,8 @@ fn read_private_key(key_path: &str) -> Result<Option<ssh_key::PrivateKey>> {
     };
     let privkey = ssh_key_import::parse_private_key(&data)
         .with_context(|| format!("loading private key from {privkey_path}"))?;
-    ensure_supported_algorithm(&privkey.algorithm(), key_path)?;
+    ssh_key_import::check_algorithm(&privkey.algorithm())
+        .with_context(|| format!("cannot use the private key from {key_path}"))?;
     Ok(Some(privkey))
 }
 
@@ -375,17 +376,8 @@ fn read_public_key(key_path: &str) -> Result<ssh_key::PublicKey> {
     };
     let data = std::fs::read_to_string(&pubkey_path)
         .with_context(|| format!("reading public key from {pubkey_path}"))?;
-    let pubkey = ssh_key::PublicKey::from_openssh(data.trim())
-        .with_context(|| format!("parsing public key from {pubkey_path}"))?;
-    ensure_supported_algorithm(&pubkey.algorithm(), key_path)?;
-    Ok(pubkey)
-}
-
-fn ensure_supported_algorithm(algo: &ssh_key::Algorithm, source: &str) -> Result<()> {
-    if matches!(algo, ssh_key::Algorithm::Rsa { .. }) {
-        bail!("{source} is an RSA key, which is not supported; use Ed25519 or ECDSA");
-    }
-    Ok(())
+    ssh_key_import::parse_authorized_key(data.trim())
+        .with_context(|| format!("cannot use the public key from {pubkey_path}"))
 }
 
 /// Hardware-token key algorithms (FIDO2 sk-*) that cannot sign directly
