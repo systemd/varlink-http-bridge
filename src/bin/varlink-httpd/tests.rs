@@ -2402,21 +2402,6 @@ fn test_default_bind_authenticated_is_wildcard() {
 }
 
 #[test]
-fn test_bind_addr_parse_defaults() {
-    // "vsock" and "vsock:" both mean CID_ANY + default port
-    for input in ["vsock", "vsock:"] {
-        let bind: BindAddr = input.parse().unwrap();
-        match bind {
-            BindAddr::Vsock { cid, port } => {
-                assert_eq!(cid, vsock::VMADDR_CID_ANY, "input: {input}");
-                assert_eq!(port, DEFAULT_PORT, "input: {input}");
-            }
-            BindAddr::Tcp(_) => panic!("expected Vsock, got {bind:?}"),
-        }
-    }
-}
-
-#[test]
 fn test_bind_addr_parse_port_only() {
     // "vsock::2000" -> CID_ANY, port 2000
     let bind: BindAddr = "vsock::2000".parse().unwrap();
@@ -2453,7 +2438,7 @@ fn test_bind_addr_parse_tcp() {
 
 #[test]
 fn test_bind_addr_parse_tcp_host_starting_with_vsock() {
-    for input in ["vsock-gw.example.com:1031", "vsockhost:1031"] {
+    for input in ["vsock-gw.example.com:1031", "vsockhost:1031", "vsock"] {
         let bind: BindAddr = input.parse().unwrap();
         match bind {
             BindAddr::Tcp(addr) => assert_eq!(addr, input),
@@ -2466,6 +2451,9 @@ fn test_bind_addr_parse_tcp_host_starting_with_vsock() {
 fn test_bind_addr_parse_errors() {
     assert!("vsock::notaport".parse::<BindAddr>().is_err());
     assert!("vsock:abc:1031".parse::<BindAddr>().is_err());
+    // the port is not optional, like in systemd's ListenStream=
+    assert!("vsock:".parse::<BindAddr>().is_err());
+    assert!("vsock:1031".parse::<BindAddr>().is_err());
 }
 
 // --- vsock integration tests ---

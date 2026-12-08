@@ -1682,61 +1682,32 @@ enum BindAddr {
 
 /// Parse a bind address string.
 ///
-/// `vsock` and strings starting with `vsock:` are parsed as vsock addresses
-/// (matching systemd's `ListenStream=` syntax):
-/// - `vsock`          -> `CID_ANY`, default port
-/// - `vsock:`         -> `CID_ANY`, default port
-/// - `vsock::PORT`    -> `CID_ANY`, explicit port
-/// - `vsock:CID:PORT` -> explicit CID and port
+/// Strings starting with `vsock:` are parsed as vsock addresses, in the
+/// syntax of systemd's `ListenStream=`:
+/// - `vsock::PORT`    -> `CID_ANY` and the port
+/// - `vsock:CID:PORT` -> the CID and the port
 ///
 /// Everything else is treated as a TCP address.
 impl std::str::FromStr for BindAddr {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
-        let rest = if s == "vsock" {
-            ""
-        } else if let Some(rest) = s.strip_prefix("vsock:") {
-            rest
-        } else {
+        let Some(rest) = s.strip_prefix("vsock:") else {
             return Ok(BindAddr::Tcp(s.to_string()));
         };
-        let parts: Vec<&str> = rest.splitn(2, ':').collect();
-        match parts.as_slice() {
-            // "vsock::PORT"
-            ["", port] => Ok(BindAddr::Vsock {
-                cid: vsock::VMADDR_CID_ANY,
-                port: port
-                    .parse()
-                    .with_context(|| format!("invalid vsock port: {port}"))?,
-            }),
-            // "vsock:CID:PORT"
-            [cid, port] => Ok(BindAddr::Vsock {
-                cid: cid
-                    .parse()
-                    .with_context(|| format!("invalid vsock CID: {cid}"))?,
-                port: port
-                    .parse()
-                    .with_context(|| format!("invalid vsock port: {port}"))?,
-            }),
-            // "vsock:PORT" (single number = port, CID_ANY)
-            [port_or_empty] => {
-                if port_or_empty.is_empty() {
-                    Ok(BindAddr::Vsock {
-                        cid: vsock::VMADDR_CID_ANY,
-                        port: DEFAULT_PORT,
-                    })
-                } else {
-                    Ok(BindAddr::Vsock {
-                        cid: vsock::VMADDR_CID_ANY,
-                        port: port_or_empty
-                            .parse()
-                            .with_context(|| format!("invalid vsock port: {port_or_empty}"))?,
-                    })
-                }
-            }
-            _ => bail!("invalid vsock bind address: {s}"),
-        }
+        let (cid, port) = rest
+            .split_once(':')
+            .with_context(|| format!("expected vsock:CID:PORT or vsock::PORT, got {s}"))?;
+        let cid = if cid.is_empty() {
+            vsock::VMADDR_CID_ANY
+        } else {
+            cid.parse()
+                .with_context(|| format!("invalid vsock CID: {cid}"))?
+        };
+        let port = port
+            .parse()
+            .with_context(|| format!("invalid vsock port: {port}"))?;
+        Ok(BindAddr::Vsock { cid, port })
     }
 }
 
