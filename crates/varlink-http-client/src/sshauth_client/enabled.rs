@@ -11,6 +11,7 @@ use varlink_http_core::TlsChannelBinding;
 use varlink_http_core::sshauth_token::{
     SSHAUTH_NONCE_HEADER, SignedParts, signer_from_agent, signer_from_private_key,
 };
+use varlink_http_core::url::Url;
 use zeroize::Zeroizing;
 
 use super::VARLINK_SSH_KEY_ENV;
@@ -130,8 +131,8 @@ impl SshSignature {
     /// When keys exist but none was ever presented to the server (all
     /// failed to sign), one unauthenticated attempt is made and the
     /// server decides whether to allow that.
-    async fn connect_with_retry(&self, url: &str) -> Result<Option<WebSocket>> {
-        if !crate::url_is_tls(url) {
+    async fn connect_with_retry(&self, url: &Url) -> Result<Option<WebSocket>> {
+        if !url.is_tls() {
             if self.configured() {
                 bail!("{VARLINK_SSH_KEY_ENV} is set but {url} is not TLS, SSH auth needs TLS");
             }
@@ -167,7 +168,7 @@ impl ClientAuth for SshSignature {
         self.key_path.is_some()
     }
 
-    fn connect<'a>(&'a self, url: &'a str) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
+    fn connect<'a>(&'a self, url: &'a Url) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
         Box::pin(self.connect_with_retry(url))
     }
 }
