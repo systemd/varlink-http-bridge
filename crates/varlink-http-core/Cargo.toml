@@ -17,7 +17,7 @@ test-helpers = []
 anyhow = "1.0.100"
 http = "1"
 tokio = { version = "1.49.0", features = ["io-util", "net"] }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", features = ["sink"] }
 bytes = "1"
 log = "0.4"
