@@ -12,6 +12,7 @@ use log::{debug, warn};
 use tokio_tungstenite::tungstenite;
 
 use varlink_http_core::tls::{self, Certificate, ClientCert};
+use varlink_http_core::url::Url;
 use varlink_http_core::{AsyncStream, BoxedStream, TlsChannelBinding};
 
 use crate::WebSocket;
@@ -380,9 +381,13 @@ impl Transport {
 
     async fn connect_vsock(
         &self,
-        url: &str,
+        url: &Url,
+        cid: u32,
+        port: u32,
     ) -> Result<(BoxedStream, String, Option<TlsChannelBinding>)> {
-        let (cid, port, path, use_tls) = parse_vsock_url(url)?;
+        let use_tls = url.is_tls();
+        let path_and_query = url.path_and_query().map_or("/", |pq| pq.as_str());
+        let ws_url = format!("{}://vsock{path_and_query}", url.ws_scheme());
         debug!("connecting to vsock CID {cid}:{port} (tls: {use_tls})");
         let raw_stream = tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(cid, port))
             .await
@@ -398,36 +403,28 @@ impl Transport {
                     "TLS handshake over vsock failed: check client cert if server requires mTLS",
                 )
                 .await?;
-            Ok((stream, format!("wss://vsock{path}"), tls_channel_binding))
+            Ok((stream, ws_url, tls_channel_binding))
         } else {
-            Ok((Box::new(raw_stream), format!("ws://vsock{path}"), None))
+            Ok((Box::new(raw_stream), ws_url, None))
         }
     }
 
     async fn connect_tcp(
         &self,
-        url: &str,
+        url: &Url,
     ) -> Result<(BoxedStream, String, Option<TlsChannelBinding>)> {
-        let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-        let (ws_scheme, use_tls) = match scheme {
-            "https" | "wss" => ("wss", true),
-            "http" | "ws" => ("ws", false),
-            _ => anyhow::bail!("unsupported scheme in URL {url}"),
-        };
-        let ws_url = format!("{ws_scheme}://{rest}");
-        let uri: tungstenite::http::Uri = ws_url.parse().context("invalid WebSocket URL")?;
-        let host = uri.host().context("URL has no host")?;
-        // Uri::host() keeps the brackets on IPv6 literals ("[::1]") but
-        // TcpStream::connect and TLS verification need the bare address
-        let host = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host)
-            .to_string();
-        let port = uri.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
+        let ws_url = format!(
+            "{}://{}{}",
+            url.ws_scheme(),
+            url.authority().map_or("", |a| a.as_str()),
+            url.path_and_query().map_or("/", |pq| pq.as_str())
+        );
+        let use_tls = url.is_tls();
+        let host = url.hostname();
+        let port = url.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
 
         debug!("connecting to {host}:{port} (tls: {use_tls})");
-        let tcp = varlink_http_core::mptcp::connect((host.as_str(), port))
+        let tcp = varlink_http_core::mptcp::connect((host, port))
             .await
             .with_context(|| format!("TCP connect to {host}:{port} failed"))?;
         varlink_http_core::set_tcp_keepalive_and_nodelay(&tcp)
@@ -437,7 +434,7 @@ impl Transport {
             let (stream, tls_channel_binding) = self
                 .handshake(
                     &format!("{host}:{port}"),
-                    &host,
+                    host,
                     true,
                     tcp,
                     "TLS handshake failed: check client certificate if server requires mTLS",
@@ -453,7 +450,7 @@ impl Transport {
     /// over it before the WebSocket upgrade.
     pub(crate) async fn connect(
         &self,
-        url: &str,
+        url: &Url,
     ) -> Result<(
         BoxedStream,
         tungstenite::http::Request<()>,
@@ -461,12 +458,11 @@ impl Transport {
     )> {
         use tungstenite::client::IntoClientRequest;
 
-        let (stream, ws_url, tls_channel_binding) =
-            if url.starts_with("vsock://") || url.starts_with("vsock+tls://") {
-                self.connect_vsock(url).await?
-            } else {
-                self.connect_tcp(url).await?
-            };
+        let (stream, ws_url, tls_channel_binding) = if let Some((cid, port)) = url.vsock_addr() {
+            self.connect_vsock(url, cid, port).await?
+        } else {
+            self.connect_tcp(url).await?
+        };
 
         // Use into_client_request() here as it auto-generates standard WS upgrade headers,
         // then we add our auth headers too
@@ -477,48 +473,11 @@ impl Transport {
     }
 }
 
-/// Parse a `vsock://CID:PORT/path` or `vsock+tls://CID:PORT/path` URL into
-/// CID, port, path and whether the scheme asks for TLS.
-///
-/// The port defaults to [`varlink_http_core::DEFAULT_PORT`] if omitted (`vsock://CID/path`).
-fn parse_vsock_url(url: &str) -> Result<(u32, u32, String, bool)> {
-    let (rest, use_tls) = if let Some(rest) = url.strip_prefix("vsock+tls://") {
-        (rest, true)
-    } else if let Some(rest) = url.strip_prefix("vsock://") {
-        (rest, false)
-    } else {
-        anyhow::bail!("not a vsock:// URL");
-    };
-
-    // Split authority from path
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-
-    let (cid, port) = varlink_http_core::parse_vsock_cid_port(authority)?;
-    Ok((cid, port, path.to_string(), use_tls))
-}
-
 fn resp_body_text(resp: &tungstenite::http::Response<Option<Vec<u8>>>) -> Option<String> {
     resp.body()
         .as_deref()
         .filter(|b| !b.is_empty())
         .map(|b| String::from_utf8_lossy(b).into_owned())
-}
-
-/// Whether `url` selects a TLS transport, mirroring the scheme handling
-/// in [`Transport::connect`] and [`Transport::connect_tcp`].
-///
-/// Schemes are case-insensitive (RFC 3986 section 3.1), so `HTTPS://` has
-/// to count as TLS here too.
-/// <https://www.rfc-editor.org/rfc/rfc3986#section-3.1>
-#[cfg(feature = "sshauth")]
-pub(crate) fn url_is_tls(url: &str) -> bool {
-    let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
-    ["https", "wss", "vsock+tls"]
-        .iter()
-        .any(|tls_scheme| scheme.eq_ignore_ascii_case(tls_scheme))
 }
 
 pub(crate) async fn ws_upgrade(
@@ -897,86 +856,9 @@ mod pin_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_vsock_url_cid_and_port() {
-        let (cid, port, path, use_tls) =
-            parse_vsock_url("vsock://2:1031/io.systemd.Manager/Describe").unwrap();
-        assert!(!use_tls);
-        assert_eq!(cid, 2);
-        assert_eq!(port, 1031);
-        assert_eq!(path, "/io.systemd.Manager/Describe");
-    }
-
-    #[test]
-    fn test_parse_vsock_url_default_port() {
-        let (cid, port, path, _) =
-            parse_vsock_url("vsock://2/io.systemd.Manager/Describe").unwrap();
-        assert_eq!(cid, 2);
-        assert_eq!(port, varlink_http_core::DEFAULT_PORT);
-        assert_eq!(path, "/io.systemd.Manager/Describe");
-    }
-
-    #[test]
-    fn test_parse_vsock_url_no_path() {
-        let (cid, port, path, _) = parse_vsock_url("vsock://3:5000").unwrap();
-        assert_eq!(cid, 3);
-        assert_eq!(port, 5000);
-        assert_eq!(path, "/");
-    }
-
-    #[test]
-    fn test_parse_vsock_url_tls_scheme() {
-        let (cid, port, path, use_tls) = parse_vsock_url("vsock+tls://2:1031/path").unwrap();
-        assert_eq!(
-            (cid, port, path.as_str(), use_tls),
-            (2, 1031, "/path", true)
-        );
-    }
-
-    #[test]
-    fn test_parse_vsock_url_errors() {
-        assert!(parse_vsock_url("http://localhost").is_err());
-        assert!(parse_vsock_url("vsock://notanumber:1031/path").is_err());
-        assert!(parse_vsock_url("vsock://2:notaport/path").is_err());
-    }
-
-    #[tokio::test]
-    async fn test_connect_refuses_an_unknown_scheme() {
-        for url in ["ftp://127.0.0.1:1/", "HTTPS://127.0.0.1:1/", "127.0.0.1:1"] {
-            let Err(err) = Transport::default().connect(url).await else {
-                panic!("connected to {url}");
-            };
-            assert_eq!(err.to_string(), format!("unsupported scheme in URL {url}"));
-        }
-    }
-
     #[cfg(feature = "sshauth")]
     mod sshauth {
-        use super::*;
         use tokio::io::AsyncWriteExt;
-
-        #[test]
-        fn test_url_is_tls_ignores_scheme_case() {
-            for url in [
-                "https://h/",
-                "HTTPS://h/",
-                "WsS://h/",
-                "VSOCK+TLS://2:1031/",
-            ] {
-                assert!(url_is_tls(url), "{url}");
-            }
-            for url in [
-                "http://h/",
-                "HTTP://h/",
-                "ws://h/",
-                "vsock://2:1031/",
-                "h:1031",
-            ] {
-                assert!(!url_is_tls(url), "{url}");
-            }
-        }
 
         /// Wraps the handshake error the same way `ws_upgrade` does.
         async fn handshake_error(response: &'static str) -> anyhow::Error {

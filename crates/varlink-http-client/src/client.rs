@@ -17,6 +17,7 @@ use crate::client_auth::ClientAuth;
 use crate::transport::{ServerTrust, Transport};
 use crate::ws::WsByteStream;
 use varlink_http_core::tls::ClientCert;
+use varlink_http_core::url::Url;
 
 /// A credential and the method that presents it.
 #[non_exhaustive]
@@ -104,6 +105,7 @@ impl Client {
     /// Returns an error if the transport cannot be set up, the server
     /// rejects the credential, or the WebSocket handshake fails.
     pub async fn connect(&self, url: &str) -> Result<crate::VarlinkStream> {
+        let url = &url.parse::<Url>()?;
         for (i, method) in self.methods.iter().enumerate() {
             let ws = match method.connect(url).await {
                 Ok(Some(ws)) => ws,
@@ -271,7 +273,7 @@ mod tests {
 
         fn connect<'a>(
             &'a self,
-            _url: &'a str,
+            _url: &'a Url,
         ) -> LocalBoxFuture<'a, Result<Option<crate::WebSocket>>> {
             Box::pin(async { Ok(None) })
         }
@@ -303,6 +305,20 @@ mod tests {
             panic!("the server rejected the upgrade");
         };
         format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn a_url_without_a_scheme_we_speak_is_refused() {
+        let client = Client {
+            transport: Transport::default(),
+            methods: vec![],
+        };
+        for url in ["ftp://127.0.0.1:1/", "127.0.0.1:1"] {
+            let Err(err) = client.connect(url).await else {
+                panic!("connected to {url}");
+            };
+            assert!(err.to_string().contains("scheme"), "{url}: {err:#}");
+        }
     }
 
     #[tokio::test]

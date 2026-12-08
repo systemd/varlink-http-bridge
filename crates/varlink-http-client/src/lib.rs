@@ -59,8 +59,6 @@ mod transport;
 
 pub use client::{Auth, Client, ClientBuilder};
 pub use transport::ServerTrust;
-#[cfg(feature = "sshauth")]
-pub(crate) use transport::url_is_tls;
 pub(crate) use transport::{config_dir, ws_upgrade};
 // What a caller needs to use the stream this crate dials, so that one
 // dependency is enough.

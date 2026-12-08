@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use futures_util::future::LocalBoxFuture;
+use varlink_http_core::url::Url;
 
 use crate::WebSocket;
 
@@ -26,7 +27,7 @@ pub(crate) trait ClientAuth {
     /// key). Boxed for object safety; non-`Send` because the binary runs a
     /// `current_thread` runtime and rustc cannot prove the SSH retry
     /// future `Send` anyway.
-    fn connect<'a>(&'a self, url: &'a str) -> LocalBoxFuture<'a, Result<Option<WebSocket>>>;
+    fn connect<'a>(&'a self, url: &'a Url) -> LocalBoxFuture<'a, Result<Option<WebSocket>>>;
 
     /// Added to the connect error when the server rejected this method.
     fn rejected_hint(&self) -> String {

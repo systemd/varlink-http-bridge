@@ -11,6 +11,7 @@ use futures_util::future::LocalBoxFuture;
 use log::debug;
 
 use varlink_http_core::secret_file::{SecretAccess, read_secret_file};
+use varlink_http_core::url::Url;
 
 use crate::WebSocket;
 use crate::client::Auth;
@@ -79,7 +80,7 @@ impl ApiKeyBearer {
 
     /// One credential only, so unlike the SSH method there is nothing to
     /// retry.
-    async fn connect_with_key(&self, url: &str) -> Result<Option<WebSocket>> {
+    async fn connect_with_key(&self, url: &Url) -> Result<Option<WebSocket>> {
         let (stream, mut request, tcb) = self.transport.connect(url).await?;
         let mut value: http::HeaderValue = format!("Bearer {}", self.key)
             .parse()
@@ -100,7 +101,7 @@ impl ClientAuth for ApiKeyBearer {
         true
     }
 
-    fn connect<'a>(&'a self, url: &'a str) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
+    fn connect<'a>(&'a self, url: &'a Url) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
         Box::pin(self.connect_with_key(url))
     }
 }

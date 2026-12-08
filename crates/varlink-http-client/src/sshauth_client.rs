@@ -78,7 +78,10 @@ mod disabled {
             match *self {}
         }
 
-        fn connect<'a>(&'a self, _url: &'a str) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
+        fn connect<'a>(
+            &'a self,
+            _url: &'a varlink_http_core::url::Url,
+        ) -> LocalBoxFuture<'a, Result<Option<WebSocket>>> {
             match *self {}
         }
     }
