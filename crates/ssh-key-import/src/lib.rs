@@ -104,6 +104,29 @@ pub fn validate(text: &str) -> anyhow::Result<Vec<ssh_key::PublicKey>> {
         .context("failed to parse authorized keys")
 }
 
+/// Checks that the bridge can verify a signature made with `algorithm`.
+///
+/// # Errors
+/// Fails for RSA.
+pub fn check_algorithm(algorithm: &ssh_key::Algorithm) -> anyhow::Result<()> {
+    if matches!(algorithm, ssh_key::Algorithm::Rsa { .. }) {
+        bail!("RSA signing is not supported, use Ed25519 or ECDSA");
+    }
+    Ok(())
+}
+
+/// Parses one `authorized_keys` line of the form `<type> <base64> [comment]`
+/// into a key the bridge accepts.
+///
+/// # Errors
+/// Fails if `line` is not such a public key, or [`check_algorithm`] refuses
+/// its algorithm.
+pub fn parse_authorized_key(line: &str) -> anyhow::Result<ssh_key::PublicKey> {
+    let key = ssh_key::PublicKey::from_openssh(line).context("parsing the public key")?;
+    check_algorithm(&key.algorithm())?;
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +199,34 @@ mod tests {
             panic!("a plain http:// URL was fetched");
         };
         assert!(format!("{err:#}").contains("https only"), "{err:#}");
+    }
+
+    const ECDSA_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKV9WmyNnZRSgqMqqjjbvLclThvz2j7eHtY6x7RGTzGaEjMnlbZQRhkKlsC2yGHCFLXyf2vf2Gfb/OU4Ci2Dkzw= carol@laptop";
+    const RSA_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDm7ZpKq1O1aKL3MEKBYzFA/EIWL25EXPP6R/6lG+IVbRUpU8QNFVtTij5lKBmX8V+CMcfyxoWiMFItVEP/hAE3CS7P3Jc/o54qaUOfVLnSC9jaPZ25bXkQjR5I+HKsjKxoT3XZZxmgUYlIAWil0rgjqHzhb/pCFPt5AgTnmPcNRWRTX17Du9rr9i4PD9R9GntSJcheg3KAcqNq24JmV8O40r8PB36FrzAuPuiA7xal0v9aY/YY14Q7P4aNthz7d8NtUEHhl7Olz27hedyZQBxPCxX/sukRgOEwrl9FPL8IjhPBWvLUcT68aHtulC13TLNoQAqrqY8fqE0bUe29xXX/ bob@laptop";
+
+    #[test]
+    fn parse_authorized_key_takes_what_the_bridge_can_verify() {
+        for line in [ED25519_KEY, ECDSA_KEY] {
+            let key = parse_authorized_key(line).unwrap();
+            assert_eq!(key.to_openssh().unwrap(), line);
+        }
+    }
+
+    #[test]
+    fn parse_authorized_key_refuses_rsa() {
+        let err = parse_authorized_key(RSA_KEY).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "RSA signing is not supported, use Ed25519 or ECDSA"
+        );
+    }
+
+    #[test]
+    fn parse_authorized_key_refuses_what_is_no_key() {
+        for line in ["", "ssh-ed25519", "ssh-ed25519 not-base64 alice@laptop"] {
+            let err = parse_authorized_key(line).unwrap_err();
+            assert_eq!(err.to_string(), "parsing the public key", "{line:?}");
+        }
     }
 
     #[test]

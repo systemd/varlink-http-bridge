@@ -42,9 +42,9 @@ impl AuthKeysFile {
 
         let mut keys = HashMap::new();
         for key in keys_vec {
-            if matches!(key.algorithm(), ssh_key::Algorithm::Rsa { .. }) {
+            if let Err(e) = ssh_key_import::check_algorithm(&key.algorithm()) {
                 warn!(
-                    "ignoring RSA key {} ({}): RSA signing is not supported, use Ed25519 or ECDSA",
+                    "ignoring key {} ({}): {e:#}",
                     key.fingerprint(HashAlg::Sha256),
                     key.comment(),
                 );
