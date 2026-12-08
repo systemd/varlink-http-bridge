@@ -2452,6 +2452,17 @@ fn test_bind_addr_parse_tcp() {
 }
 
 #[test]
+fn test_bind_addr_parse_tcp_host_starting_with_vsock() {
+    for input in ["vsock-gw.example.com:1031", "vsockhost:1031"] {
+        let bind: BindAddr = input.parse().unwrap();
+        match bind {
+            BindAddr::Tcp(addr) => assert_eq!(addr, input),
+            BindAddr::Vsock { .. } => panic!("expected Tcp for {input}"),
+        }
+    }
+}
+
+#[test]
 fn test_bind_addr_parse_errors() {
     assert!("vsock::notaport".parse::<BindAddr>().is_err());
     assert!("vsock:abc:1031".parse::<BindAddr>().is_err());

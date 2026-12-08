@@ -1682,7 +1682,7 @@ enum BindAddr {
 
 /// Parse a bind address string.
 ///
-/// Strings starting with `vsock` are parsed as vsock addresses
+/// `vsock` and strings starting with `vsock:` are parsed as vsock addresses
 /// (matching systemd's `ListenStream=` syntax):
 /// - `vsock`          -> `CID_ANY`, default port
 /// - `vsock:`         -> `CID_ANY`, default port
@@ -1694,20 +1694,13 @@ impl std::str::FromStr for BindAddr {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
-        let Some(rest) = s.strip_prefix("vsock") else {
+        let rest = if s == "vsock" {
+            ""
+        } else if let Some(rest) = s.strip_prefix("vsock:") {
+            rest
+        } else {
             return Ok(BindAddr::Tcp(s.to_string()));
         };
-        // "vsock" or "vsock:" with nothing after
-        if rest.is_empty() || rest == ":" {
-            return Ok(BindAddr::Vsock {
-                cid: vsock::VMADDR_CID_ANY,
-                port: DEFAULT_PORT,
-            });
-        }
-        // must start with ':'
-        let rest = rest
-            .strip_prefix(':')
-            .ok_or_else(|| anyhow::anyhow!("invalid vsock bind address: {s}"))?;
         let parts: Vec<&str> = rest.splitn(2, ':').collect();
         match parts.as_slice() {
             // "vsock::PORT"
