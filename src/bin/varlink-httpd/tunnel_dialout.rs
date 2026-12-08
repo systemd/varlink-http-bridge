@@ -16,6 +16,7 @@ use varlink_http_bridge::BoxedStream;
 use varlink_http_bridge::node_id::NodeId;
 use varlink_http_bridge::tls;
 use varlink_http_bridge::tunnel::{TUNNEL_PATH, TunnelStream, server_handshake};
+use varlink_http_bridge::url::Url;
 use varlink_http_bridge::ws::WsByteStream;
 
 use crate::tunnel_listener::StreamSink;
@@ -40,40 +41,19 @@ impl TunnelUrl {
     /// path, the tunnel is always at [`TUNNEL_PATH`], and the port
     /// defaults to 2062.
     fn parse(url: &str) -> Result<Self> {
-        let uri: http::Uri = url
-            .parse()
-            .with_context(|| format!("invalid --relay URL {url:?}"))?;
-        let tls = match uri.scheme_str() {
-            Some("wss") => true,
-            Some("ws") => false,
-            _ => bail!("--relay must be a ws:// or wss:// URL, got {url:?}"),
-        };
-        if uri.path() != "/" || uri.query().is_some() {
-            bail!("--relay takes no path, {TUNNEL_PATH} is implied: {url:?}");
+        // Note that we do not show the URL as it might contain secrets
+        let parsed: Url = url.parse().context("parsing the tunnel url")?;
+        let scheme = parsed.scheme_str().unwrap_or_default();
+        if !matches!(scheme, "ws" | "wss") {
+            bail!("--relay must be a ws:// or wss:// URL, not {scheme}://");
         }
-        let authority = uri
-            .authority()
-            .with_context(|| format!("--relay needs a host: {url:?}"))?;
-        if authority.as_str().contains('@') {
-            bail!("--relay takes no credentials: {url:?}");
+        if parsed.path() != "/" || parsed.query().is_some() {
+            bail!("--relay takes no path, {TUNNEL_PATH} is implied");
         }
-        // Uri keeps the brackets on an IPv6 literal
-        let host = authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        // port_u16() is None both without a port and with one out of range
-        let port = if authority.as_str().len() > authority.host().len() {
-            authority
-                .port_u16()
-                .with_context(|| format!("invalid port in {url:?}"))?
-        } else {
-            2062
-        };
         Ok(Self {
-            tls,
-            host: host.to_string(),
-            port,
+            tls: parsed.is_tls(),
+            host: parsed.hostname().to_string(),
+            port: parsed.port_u16().unwrap_or(2062),
         })
     }
 
@@ -330,6 +310,30 @@ mod tests {
             "ws://user@relay.example",
         ] {
             assert!(TunnelUrl::parse(bad).is_err(), "must reject {bad:?}");
+        }
+
+        // the whole message, so that no error starts to repeat the URL
+        let no_path = format!("--relay takes no path, {TUNNEL_PATH} is implied");
+        for (url, expected) in [
+            (
+                "ws://user:secret@relay.example",
+                "parsing the tunnel url: URL must not contain credentials",
+            ),
+            (
+                "ftp://relay.example/secret",
+                "parsing the tunnel url: unsupported URL scheme ftp",
+            ),
+            ("ws://relay.example/secret", no_path.as_str()),
+            ("ws://relay.example?token=secret", no_path.as_str()),
+            (
+                "https://relay.example",
+                "--relay must be a ws:// or wss:// URL, not https://",
+            ),
+        ] {
+            let Err(err) = TunnelUrl::parse(url) else {
+                panic!("must reject {url:?}");
+            };
+            assert_eq!(format!("{err:#}"), expected, "{url}");
         }
     }
 
