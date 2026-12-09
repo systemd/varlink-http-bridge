@@ -25,16 +25,12 @@ use crate::tunnel_listener::StreamSink;
 /// the relay opens to `sink`.
 pub(crate) fn start(url: &str, node_id: NodeId, sink: StreamSink) -> Result<()> {
     let target = TunnelUrl::parse(url)?;
-    let relay_tls = target.tls.then(tls::Connector::system).transpose()?;
+    let relay_tls = target.0.is_tls().then(tls::Connector::system).transpose()?;
     tokio::spawn(dial_loop(target, node_id, relay_tls, sink));
     Ok(())
 }
 
-struct TunnelUrl {
-    tls: bool,
-    host: String,
-    port: u16,
-}
+struct TunnelUrl(Url);
 
 impl TunnelUrl {
     /// Parse `ws://host[:port]` or `wss://host[:port]`. The URL takes no
@@ -50,25 +46,23 @@ impl TunnelUrl {
         if parsed.path() != "/" || parsed.query().is_some() {
             bail!("--relay takes no path, {TUNNEL_PATH} is implied");
         }
-        Ok(Self {
-            tls: parsed.is_tls(),
-            host: parsed.hostname().to_string(),
-            port: parsed.port_u16().unwrap_or(2062),
-        })
+        Ok(Self(parsed))
+    }
+
+    fn port(&self) -> u16 {
+        self.0.port_u16().unwrap_or(2062)
     }
 
     fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+        // Uri::host() keeps the brackets of an IPv6 address
+        let host = self.0.host().unwrap_or_default();
+        format!("{host}:{}", self.port())
     }
 
     fn ws_url(&self, node_id: NodeId) -> String {
-        let scheme = if self.tls { "wss" } else { "ws" };
         format!(
-            "{scheme}://{}{TUNNEL_PATH}?node_id={node_id}",
+            "{}://{}{TUNNEL_PATH}?node_id={node_id}",
+            self.0.ws_scheme(),
             self.authority()
         )
     }
@@ -161,14 +155,14 @@ async fn dial(
     // none of these steps has a timeout of its own, a relay that accepts
     // and then says nothing would park the dial loop for good
     let prelude = async {
-        let tcp = varlink_http_bridge::mptcp::connect((target.host.as_str(), target.port))
+        let tcp = varlink_http_bridge::mptcp::connect((target.0.hostname(), target.port()))
             .await
             .context("connecting to relay")?;
         varlink_http_bridge::set_tcp_keepalive_and_nodelay(&tcp)?;
         let stream: BoxedStream = match relay_tls {
             Some(connector) => Box::new(
                 connector
-                    .connect(&target.host, true, tcp)
+                    .connect(target.0.hostname(), true, tcp)
                     .await
                     .context("TLS connect to relay")?
                     .0,
@@ -261,11 +255,8 @@ mod tests {
 
     async fn stub_relay() -> (TcpListener, TunnelUrl) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = TunnelUrl {
-            tls: false,
-            host: "127.0.0.1".to_string(),
-            port: listener.local_addr().unwrap().port(),
-        };
+        let port = listener.local_addr().unwrap().port();
+        let target = TunnelUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap();
         (listener, target)
     }
 
@@ -277,17 +268,17 @@ mod tests {
     #[test]
     fn tunnel_url_parsing() {
         let url = TunnelUrl::parse("wss://relay.example:2062").unwrap();
-        assert!(url.tls);
-        assert_eq!((url.host.as_str(), url.port), ("relay.example", 2062));
+        assert!(url.0.is_tls());
+        assert_eq!((url.0.hostname(), url.port()), ("relay.example", 2062));
 
         let url = TunnelUrl::parse("ws://relay.example").unwrap();
-        assert!(!url.tls);
-        assert_eq!((url.host.as_str(), url.port), ("relay.example", 2062));
+        assert!(!url.0.is_tls());
+        assert_eq!((url.0.hostname(), url.port()), ("relay.example", 2062));
 
         let url = TunnelUrl::parse("wss://[2001:db8::1]:2062").unwrap();
-        assert_eq!((url.host.as_str(), url.port), ("2001:db8::1", 2062));
+        assert_eq!((url.0.hostname(), url.port()), ("2001:db8::1", 2062));
         let url = TunnelUrl::parse("ws://[::1]").unwrap();
-        assert_eq!((url.host.as_str(), url.port), ("::1", 2062));
+        assert_eq!((url.0.hostname(), url.port()), ("::1", 2062));
 
         let id: NodeId = TEST_NODE.parse().unwrap();
         assert_eq!(
