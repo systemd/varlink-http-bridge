@@ -2673,6 +2673,29 @@ fn test_unread_credentials_reports_tls_material_hidden_by_explicit_paths() {
 }
 
 #[test]
+fn test_cli_relay_error_does_not_repeat_the_url() {
+    // the whole message, so that no error starts to repeat the URL
+    for (url, expected) in [
+        (
+            "ws://user:secret@relay.example",
+            "parsing --relay: URL must not contain credentials",
+        ),
+        (
+            "ftp://relay.example/secret",
+            "parsing --relay: unsupported URL scheme ftp",
+        ),
+        (
+            "ws://relay.example:secret",
+            "parsing --relay: invalid port in URL",
+        ),
+    ] {
+        let parser = lexopt::Parser::from_args(["--auth=none", &format!("--relay={url}")]);
+        let err = format!("{:#}", crate::parse_cli(parser).unwrap_err());
+        assert_eq!(err, expected, "{url}");
+    }
+}
+
+#[test]
 fn test_cli_pairs_repeated_cert_and_key_flags_in_order() {
     let parser = lexopt::Parser::from_args([
         "--auth=none",
