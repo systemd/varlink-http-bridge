@@ -136,7 +136,7 @@ impl SshSignature {
         if !url.is_tls() {
             if self.configured() {
                 bail!(Misconfigured(format!(
-                    "{VARLINK_SSH_KEY_ENV} is set but {url} is not TLS, SSH auth needs TLS"
+                    "{VARLINK_SSH_KEY_ENV} is set but {url:?} is not TLS, SSH auth needs TLS"
                 )));
             }
             debug!("plain transport, not offering SSH auth");

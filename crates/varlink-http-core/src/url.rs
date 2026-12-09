@@ -11,7 +11,9 @@ const SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "vsock", "vsock+tls"];
 
 /// A [`http::Uri`] that is known to have a scheme we speak, in lower case,
 /// and a host, or a CID for vsock. Get one with `str::parse()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Print it with `{:?}`, which leaves out the query. There is no `Display`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Url {
     uri: http::Uri,
     vsock_addr: Option<(u32, u32)>,
@@ -96,9 +98,17 @@ impl std::str::FromStr for Url {
     }
 }
 
-impl fmt::Display for Url {
+// no Display, so that `{url}` does not compile and a URL in a message
+// goes through here: a query may hold a token
+impl fmt::Debug for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.uri.fmt(f)
+        let scheme = self.scheme_str().unwrap_or_default();
+        let authority = self.authority().map_or("", |a| a.as_str());
+        write!(f, "{scheme}://{authority}{}", self.path())?;
+        if self.query().is_some() {
+            f.write_str("?[redacted]")?;
+        }
+        Ok(())
     }
 }
 
@@ -175,6 +185,20 @@ mod tests {
             "ws://2001:db8::1",
         ] {
             assert!(url.parse::<Url>().is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn test_debug_leaves_out_the_query() {
+        for (url, printed) in [
+            ("https://h:1031/ws/x", "https://h:1031/ws/x"),
+            ("WSS://[::1]", "wss://[::1]/"),
+            ("vsock+tls://3:70000/p", "vsock+tls://3:70000/p"),
+            ("https://h/ws/x?token=secret", "https://h/ws/x?[redacted]"),
+            ("ws://h?token=secret", "ws://h/?[redacted]"),
+        ] {
+            let parsed: Url = url.parse().unwrap();
+            assert_eq!(format!("{parsed:?}"), printed, "{url}");
         }
     }
 
