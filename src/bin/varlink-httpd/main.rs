@@ -40,6 +40,7 @@ use tower::{Layer as _, ServiceExt as _};
 use varlink_http_bridge::TlsChannelBinding;
 use varlink_http_bridge::sysconf::CredentialsLoader;
 use varlink_http_bridge::tls;
+use varlink_http_bridge::url::Url;
 use zlink::varlink_service::Proxy;
 
 mod auth_api_key;
@@ -1664,6 +1665,8 @@ async fn start_server(
     serve_listener(listener, tls_config, app, header_read_timeout).await
 }
 
+// one value per process, the size does not matter
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum Command {
     Bridge(BridgeCli),
@@ -1723,7 +1726,7 @@ struct BridgeCli {
     auth: Vec<AuthMechanism>,
     api_keys: Option<std::path::PathBuf>,
     insecure: bool,
-    relay: Option<String>,
+    relay: Option<Url>,
     instance: Option<String>,
 }
 
@@ -1872,7 +1875,12 @@ fn parse_cli(mut parser: lexopt::Parser) -> anyhow::Result<Command> {
             Long("auth") => auth = Some(parse_auth(&parser.value()?.string()?)?),
             Long("api-keys") => api_keys = Some(parser.value()?.into()),
             Long("insecure") => insecure = true,
-            Long("relay") => relay = Some(parser.value()?.parse()?),
+            Long("relay") => {
+                // not parser.value()?.parse(): its error repeats the value,
+                // which may hold a password
+                let url = parser.value()?.string()?;
+                relay = Some(url.parse().context("parsing --relay")?);
+            }
             Long("instance") => instance = Some(parser.value()?.parse()?),
             Long("help") => {
                 print_help();
