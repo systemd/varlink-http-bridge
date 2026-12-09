@@ -5,8 +5,6 @@
 use std::fmt;
 use std::ops::Deref;
 
-use anyhow::{Context as _, bail};
-
 const SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "vsock", "vsock+tls"];
 
 /// A [`http::Uri`] that is known to have a scheme we speak, in lower case,
@@ -58,42 +56,92 @@ impl Deref for Url {
     }
 }
 
-impl std::str::FromStr for Url {
-    type Err = anyhow::Error;
+/// Why a string is not a [`Url`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum UrlError {
+    /// Not a URL at all, the source says why.
+    Invalid(http::Error),
+    /// There is no `scheme://`.
+    NoScheme,
+    /// The scheme, in lower case, is not one we speak.
+    UnsupportedScheme(String),
+    /// There is no host, or no CID for vsock.
+    NoHost,
+    /// There is a `user@` or `user:password@` in front of the host.
+    HasCredentials,
+    /// The TCP port is not a number or does not fit.
+    InvalidPort,
+    /// The CID or the port of a vsock URL is not a number or does not fit.
+    InvalidVsockAddr,
+}
 
-    fn from_str(s: &str) -> anyhow::Result<Self> {
-        // the errors do not repeat the URL: it may hold a password
-        let uri: http::Uri = s.parse().context("invalid URL")?;
+// the messages do not repeat the URL: it may hold a password
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(_) => f.write_str("invalid URL"),
+            Self::NoScheme => f.write_str("URL has no scheme"),
+            Self::UnsupportedScheme(scheme) => write!(f, "unsupported URL scheme {scheme}"),
+            Self::NoHost => f.write_str("URL has no host"),
+            Self::HasCredentials => f.write_str("URL must not contain credentials"),
+            Self::InvalidPort => f.write_str("invalid port in URL"),
+            Self::InvalidVsockAddr => f.write_str("invalid vsock CID or port in URL"),
+        }
+    }
+}
+
+impl std::error::Error for UrlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for Url {
+    type Err = UrlError;
+
+    fn from_str(s: &str) -> Result<Self, UrlError> {
+        let uri: http::Uri = s
+            .parse()
+            .map_err(|e| UrlError::Invalid(http::Error::from(e)))?;
         // case-insensitive: https://www.rfc-editor.org/rfc/rfc3986#section-3.1
         let scheme = uri
             .scheme_str()
-            .context("URL has no scheme")?
+            .ok_or(UrlError::NoScheme)?
             .to_ascii_lowercase();
         if !SCHEMES.contains(&scheme.as_str()) {
-            bail!("unsupported URL scheme {scheme}");
+            return Err(UrlError::UnsupportedScheme(scheme));
         }
-        let authority = uri.authority().context("URL has no host")?;
+        let authority = uri.authority().ok_or(UrlError::NoHost)?;
         if authority.as_str().contains('@') {
-            bail!("URL must not contain credentials");
+            return Err(UrlError::HasCredentials);
         }
         if authority.host().is_empty() {
-            bail!("URL has no host");
+            return Err(UrlError::NoHost);
         }
         let vsock_addr = if scheme.starts_with("vsock") {
-            Some(crate::parse_vsock_cid_port(authority.as_str())?)
+            let addr = crate::parse_vsock_cid_port(authority.as_str())
+                .map_err(|_| UrlError::InvalidVsockAddr)?;
+            Some(addr)
         } else {
             // Uri::port_u16() is None both without a port and with one
             // that is not a u16
             let has_port = authority.as_str().len() > authority.host().len();
             if has_port && authority.port_u16().is_none() {
-                bail!("invalid port in URL");
+                return Err(UrlError::InvalidPort);
             }
             None
         };
         // Uri only lower-cases http and https itself
         let mut parts = uri.into_parts();
-        parts.scheme = Some(scheme.parse().context("invalid URL")?);
-        let uri = http::Uri::from_parts(parts).context("invalid URL")?;
+        let scheme = scheme
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| UrlError::Invalid(e.into()))?;
+        parts.scheme = Some(scheme);
+        let uri = http::Uri::from_parts(parts).map_err(|e| UrlError::Invalid(e.into()))?;
         Ok(Self { uri, vsock_addr })
     }
 }
@@ -161,31 +209,43 @@ mod tests {
 
     #[test]
     fn test_parse_errors() {
-        for url in [
-            "",
-            "h:1031",
-            "/path",
-            "ws://",
-            "ftp://h/",
-            "httpx://h/",
-            "vsock:2:1031",
-            "ws://h:notaport",
-            "ws://h:99999",
-            "ws://h:",
-            "ws://:80",
-            "ws://u@h",
-            "ws://u:p@h:80",
-            "vsock://:1031",
-            "vsock://notacid:1031",
-            "vsock://2:notaport",
-            "vsock://2:",
-            "vsock://2:4294967296",
-            "vsock://u@2:1031",
+        for (url, msg) in [
+            ("", "invalid URL"),
+            ("h:1031", "URL has no scheme"),
+            ("/path", "URL has no scheme"),
+            ("ws://", "invalid URL"),
+            ("ftp://h/", "unsupported URL scheme ftp"),
+            ("httpx://h/", "unsupported URL scheme httpx"),
+            ("vsock:2:1031", "invalid URL"),
+            ("ws://h:notaport", "invalid port in URL"),
+            ("ws://h:99999", "invalid port in URL"),
+            ("ws://h:", "invalid port in URL"),
+            ("ws://:80", "URL has no host"),
+            ("ws://u@h", "URL must not contain credentials"),
+            ("ws://u:p@h:80", "URL must not contain credentials"),
+            ("vsock://:1031", "URL has no host"),
+            ("vsock://notacid:1031", "invalid vsock CID or port in URL"),
+            ("vsock://2:notaport", "invalid vsock CID or port in URL"),
+            ("vsock://2:", "invalid vsock CID or port in URL"),
+            ("vsock://2:4294967296", "invalid vsock CID or port in URL"),
+            ("vsock://u@2:1031", "URL must not contain credentials"),
             // would be host "2001:db8:" on port 1
-            "ws://2001:db8::1",
+            ("ws://2001:db8::1", "invalid URL"),
         ] {
-            assert!(url.parse::<Url>().is_err(), "{url}");
+            let err = url.parse::<Url>().unwrap_err();
+            assert_eq!(err.to_string(), msg, "{url}");
         }
+    }
+
+    #[test]
+    fn test_parse_error_is_typed() {
+        let err = "ws://u:p@h".parse::<Url>().unwrap_err();
+        assert!(matches!(err, UrlError::HasCredentials));
+        let err = "FTP://h".parse::<Url>().unwrap_err();
+        assert!(matches!(err, UrlError::UnsupportedScheme(s) if s == "ftp"));
+        // anyhow prints the reason of http below ours
+        let err = anyhow::Error::from("".parse::<Url>().unwrap_err());
+        assert_eq!(format!("{err:#}"), "invalid URL: empty string");
     }
 
     #[test]
