@@ -23,8 +23,8 @@ use crate::tunnel_listener::StreamSink;
 
 /// Dial `url` and keep the tunnel up from now on, handing every stream
 /// the relay opens to `sink`.
-pub(crate) fn start(url: &str, node_id: NodeId, sink: StreamSink) -> Result<()> {
-    let target = TunnelUrl::parse(url)?;
+pub(crate) fn start(url: &Url, node_id: NodeId, sink: StreamSink) -> Result<()> {
+    let target = TunnelUrl::new(url)?;
     let relay_tls = target.0.is_tls().then(tls::Connector::system).transpose()?;
     tokio::spawn(dial_loop(target, node_id, relay_tls, sink));
     Ok(())
@@ -33,20 +33,17 @@ pub(crate) fn start(url: &str, node_id: NodeId, sink: StreamSink) -> Result<()> 
 struct TunnelUrl(Url);
 
 impl TunnelUrl {
-    /// Parse `ws://host[:port]` or `wss://host[:port]`. The URL takes no
+    /// Takes `ws://host[:port]` or `wss://host[:port]`. The URL takes no
     /// path, the tunnel is always at [`TUNNEL_PATH`], and the port
     /// defaults to 2062.
-    fn parse(url: &str) -> Result<Self> {
-        // Note that we do not show the URL as it might contain secrets
-        let parsed: Url = url.parse().context("parsing the tunnel url")?;
-        let scheme = parsed.scheme_str().unwrap_or_default();
-        if !matches!(scheme, "ws" | "wss") {
-            bail!("--relay must be a ws:// or wss:// URL, not {scheme}://");
+    fn new(url: &Url) -> Result<Self> {
+        if !matches!(url.scheme_str(), Some("ws" | "wss")) {
+            bail!("--relay must be a ws:// or wss:// URL, got {url:?}");
         }
-        if parsed.path() != "/" || parsed.query().is_some() {
-            bail!("--relay takes no path, {TUNNEL_PATH} is implied");
+        if url.path() != "/" || url.query().is_some() {
+            bail!("--relay takes no path, {TUNNEL_PATH} is implied: {url:?}");
         }
-        Ok(Self(parsed))
+        Ok(Self(url.clone()))
     }
 
     fn port(&self) -> u16 {
@@ -256,7 +253,7 @@ mod tests {
     async fn stub_relay() -> (TcpListener, TunnelUrl) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let target = TunnelUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap();
+        let target = parse(&format!("ws://127.0.0.1:{port}")).unwrap();
         (listener, target)
     }
 
@@ -265,28 +262,32 @@ mod tests {
         StreamSink::new(conns, "stub relay".into())
     }
 
+    fn parse(url: &str) -> Result<TunnelUrl> {
+        TunnelUrl::new(&url.parse()?)
+    }
+
     #[test]
     fn tunnel_url_parsing() {
-        let url = TunnelUrl::parse("wss://relay.example:2062").unwrap();
+        let url = parse("wss://relay.example:2062").unwrap();
         assert!(url.0.is_tls());
         assert_eq!((url.0.hostname(), url.port()), ("relay.example", 2062));
 
-        let url = TunnelUrl::parse("ws://relay.example").unwrap();
+        let url = parse("ws://relay.example").unwrap();
         assert!(!url.0.is_tls());
         assert_eq!((url.0.hostname(), url.port()), ("relay.example", 2062));
 
-        let url = TunnelUrl::parse("wss://[2001:db8::1]:2062").unwrap();
+        let url = parse("wss://[2001:db8::1]:2062").unwrap();
         assert_eq!((url.0.hostname(), url.port()), ("2001:db8::1", 2062));
-        let url = TunnelUrl::parse("ws://[::1]").unwrap();
+        let url = parse("ws://[::1]").unwrap();
         assert_eq!((url.0.hostname(), url.port()), ("::1", 2062));
 
         let id: NodeId = TEST_NODE.parse().unwrap();
         assert_eq!(
-            TunnelUrl::parse("ws://r:80").unwrap().ws_url(id),
+            parse("ws://r:80").unwrap().ws_url(id),
             format!("ws://r:80{TUNNEL_PATH}?node_id={TEST_NODE}")
         );
         assert_eq!(
-            TunnelUrl::parse("ws://[::1]:80").unwrap().ws_url(id),
+            parse("ws://[::1]:80").unwrap().ws_url(id),
             format!("ws://[::1]:80{TUNNEL_PATH}?node_id={TEST_NODE}")
         );
 
@@ -300,28 +301,27 @@ mod tests {
             "ws://2001:db8::1",
             "ws://user@relay.example",
         ] {
-            assert!(TunnelUrl::parse(bad).is_err(), "must reject {bad:?}");
+            assert!(parse(bad).is_err(), "must reject {bad:?}");
         }
 
-        // the whole message, so that no error starts to repeat the URL
+        // the whole message, so that no error starts to print the query
         let no_path = format!("--relay takes no path, {TUNNEL_PATH} is implied");
         for (url, expected) in [
             (
-                "ws://user:secret@relay.example",
-                "parsing the tunnel url: URL must not contain credentials",
+                "ws://relay.example/path",
+                format!("{no_path}: ws://relay.example/path"),
             ),
             (
-                "ftp://relay.example/secret",
-                "parsing the tunnel url: unsupported URL scheme ftp",
+                "ws://relay.example?token=secret",
+                format!("{no_path}: ws://relay.example/?[redacted]"),
             ),
-            ("ws://relay.example/secret", no_path.as_str()),
-            ("ws://relay.example?token=secret", no_path.as_str()),
             (
-                "https://relay.example",
-                "--relay must be a ws:// or wss:// URL, not https://",
+                "https://relay.example?token=secret",
+                "--relay must be a ws:// or wss:// URL, got https://relay.example/?[redacted]"
+                    .to_string(),
             ),
         ] {
-            let Err(err) = TunnelUrl::parse(url) else {
+            let Err(err) = parse(url) else {
                 panic!("must reject {url:?}");
             };
             assert_eq!(format!("{err:#}"), expected, "{url}");

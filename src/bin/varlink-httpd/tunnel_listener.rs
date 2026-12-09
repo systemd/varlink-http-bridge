@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use varlink_http_bridge::node_id::NodeId;
 use varlink_http_bridge::tunnel::{MAX_TUNNEL_STREAMS, TunnelStream};
+use varlink_http_bridge::url::Url;
 
 use crate::tunnel_dialout;
 
@@ -28,10 +29,10 @@ pub(crate) struct TunnelListener {
 }
 
 impl TunnelListener {
-    pub(crate) fn start(url: &str, node_id: NodeId) -> Result<Self> {
+    pub(crate) fn start(url: &Url, node_id: NodeId) -> Result<Self> {
         // h2 caps the open streams, so this never fills and deliver never waits
         let (tx, rx) = mpsc::channel(MAX_TUNNEL_STREAMS as usize);
-        let describe: Arc<str> = format!("{url} as node {node_id}").into();
+        let describe: Arc<str> = format!("{url:?} as node {node_id}").into();
         tunnel_dialout::start(url, node_id, StreamSink::new(tx, Arc::clone(&describe)))?;
         Ok(Self {
             conns: rx,
