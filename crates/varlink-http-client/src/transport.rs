@@ -16,6 +16,7 @@ use varlink_http_core::url::Url;
 use varlink_http_core::{AsyncStream, BoxedStream, TlsChannelBinding};
 
 use crate::WebSocket;
+use crate::error::NotReached;
 
 /// Candidate client configuration directories, most specific first:
 /// 1. `$XDG_CONFIG_HOME/varlinkctl-http/`
@@ -391,7 +392,7 @@ impl Transport {
         debug!("connecting to vsock CID {cid}:{port} (tls: {use_tls})");
         let raw_stream = tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(cid, port))
             .await
-            .with_context(|| format!("vsock connect to CID {cid}:{port} failed"))?;
+            .with_context(|| NotReached(format!("vsock connect to CID {cid}:{port} failed")))?;
 
         if use_tls {
             let (stream, tls_channel_binding) = self
@@ -426,7 +427,7 @@ impl Transport {
         debug!("connecting to {host}:{port} (tls: {use_tls})");
         let tcp = varlink_http_core::mptcp::connect((host, port))
             .await
-            .with_context(|| format!("TCP connect to {host}:{port} failed"))?;
+            .with_context(|| NotReached(format!("TCP connect to {host}:{port} failed")))?;
         varlink_http_core::set_tcp_keepalive_and_nodelay(&tcp)
             .context("configure client socket")?;
 

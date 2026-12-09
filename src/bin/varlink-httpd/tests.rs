@@ -2316,7 +2316,8 @@ mod ml_dsa_tests {
         server: &TestServer<std::net::SocketAddr>,
     ) -> anyhow::Result<()> {
         let url = format!("https://{}/ws/services/io.test.Stub", server.addr);
-        client.connect(&url).await.map(drop)
+        client.connect(&url).await?;
+        Ok(())
     }
 
     #[tokio::test]

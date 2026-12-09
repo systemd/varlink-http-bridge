@@ -54,10 +54,12 @@
 mod api_key_client;
 mod client;
 mod client_auth;
+mod error;
 mod sshauth_client;
 mod transport;
 
 pub use client::{Auth, Client, ClientBuilder};
+pub use error::Error;
 pub use transport::ServerTrust;
 pub(crate) use transport::{config_dir, ws_upgrade};
 // What a caller needs to use the stream this crate dials, so that one
