@@ -25,7 +25,22 @@ checkable rule so a reviewer can point at the exact line that breaks it.
 - Values that belong together or that have to be valid are their own type
   with a constructor and accessors, not a loose string, a tuple or a nested
   map. A parsed name is a type that can only hold a valid name, so no
-  function has to check it again.
+  function has to check it again. Input is parsed into its type where it
+  enters the program (the command line, the environment, a request), and
+  from there only the type is passed on, never the string.
+- Types, functions and concepts are orthogonal: each does one thing and
+  no two overlap. So new code reuses what is there. Before a change adds a
+  helper, a type or an environment variable, look for an existing one in
+  the module and in the files next to it, like `url::Url` for a URL or
+  `sysconf::CredentialsLoader` for a credential. A second way to do the
+  same thing needs its reason in the commit message.
+- New code is symmetric to what is there. A function is named and shaped
+  after its siblings, like `connect_vsock` next to `connect_tcp`, and its
+  doc comment says how it differs from them. A wrapper keeps the verb of
+  the library it wraps, like `Connector::connect` around the `connect` of
+  openssl. A method that has the name of one on the wrapped type behaves
+  like it, and gets a name of its own when it does not, like
+  `Url::hostname` next to `http::Uri::host`.
 - Comments are precise and coincide with what the code does. They explain the
   "why". If the code is not obvious, they also explain the "what?" on
   high-level terms.
@@ -74,6 +89,9 @@ something (like building an HTTP error reply) requires a typed error.
   add context.
 - `anyhow!` is for errors that genuinely have no source, e.g. inside
   `Option::ok_or_else`.
+- An error does not repeat input that may hold a secret, like a URL or a
+  header value. It says what is wrong with it. Watch for helpers that do
+  repeat it, like `parse()` of lexopt.
 - A library crate (below `crates/`) may return anyhow as long as no caller
   needs to tell its failures apart. Once one does, that case gets an error
   type of its own in that crate, and callers match on that type.
