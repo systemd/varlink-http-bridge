@@ -96,7 +96,7 @@ impl Client {
     ///
     /// `url` is the full endpoint, `https://host:1031/ws/services/io.systemd.Hostname`
     /// (`/ws/sockets/` is the older spelling); `http` and `vsock://cid:port`
-    /// work the same way. The first applicable auth method wins: the API key
+    /// work the same way. It is a string or a [`Url`]. The first applicable auth method wins: the API key
     /// if set, else the SSH key or every key in the agent, else no credential
     /// and the server decides. The ssh-agent path may wait for a hardware key
     /// to be touched. The future is not `Send`.
@@ -104,8 +104,12 @@ impl Client {
     /// # Errors
     /// Returns an error if the transport cannot be set up, the server
     /// rejects the credential, or the WebSocket handshake fails.
-    pub async fn connect(&self, url: &str) -> Result<crate::VarlinkStream, Error> {
-        let url = url.parse::<Url>().map_err(Error::config)?;
+    pub async fn connect<U>(&self, url: U) -> Result<crate::VarlinkStream, Error>
+    where
+        U: TryInto<Url>,
+        U::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let url = url.try_into().map_err(|e| Error::config(e.into()))?;
         self.connect_url(&url).await.map_err(Error::connect)
     }
 
@@ -302,7 +306,7 @@ mod tests {
 
     /// The error of connecting to a server that answers `status`.
     async fn rejection(status: &'static str, configured: bool) -> Error {
-        let url = rejecting_server(status).await;
+        let url: Url = rejecting_server(status).await.parse().unwrap();
         let client = Client {
             transport: Transport::default(),
             methods: vec![Box::new(NotApplicable { configured })],

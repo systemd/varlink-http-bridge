@@ -146,6 +146,28 @@ impl std::str::FromStr for Url {
     }
 }
 
+impl TryFrom<&str> for Url {
+    type Error = UrlError;
+
+    fn try_from(s: &str) -> Result<Self, UrlError> {
+        s.parse()
+    }
+}
+
+impl TryFrom<&String> for Url {
+    type Error = UrlError;
+
+    fn try_from(s: &String) -> Result<Self, UrlError> {
+        s.parse()
+    }
+}
+
+impl From<&Url> for Url {
+    fn from(url: &Url) -> Self {
+        url.clone()
+    }
+}
+
 // no Display, so that `{url}` does not compile and a URL in a message
 // goes through here: a query may hold a token
 impl fmt::Debug for Url {
@@ -260,6 +282,15 @@ mod tests {
             let parsed: Url = url.parse().unwrap();
             assert_eq!(format!("{parsed:?}"), printed, "{url}");
         }
+    }
+
+    #[test]
+    fn test_conversions() {
+        let url: Url = "https://h:1031/p".parse().unwrap();
+        assert_eq!(Url::try_from("https://h:1031/p").unwrap(), url);
+        assert_eq!(Url::try_from(&"https://h:1031/p".to_string()).unwrap(), url);
+        assert_eq!(Url::from(&url), url);
+        assert!(Url::try_from("ftp://h/").is_err());
     }
 
     #[test]

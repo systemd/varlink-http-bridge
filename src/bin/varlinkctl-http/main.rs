@@ -15,7 +15,7 @@ use log::{debug, warn};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
-use varlink_http_client::{Client, VarlinkStream};
+use varlink_http_client::{Client, Url, VarlinkStream};
 
 // Time to wait until a close needs to be complete before giving up.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -147,6 +147,7 @@ async fn main() -> Result<()> {
         (None, None) => bail!("bridge URL required via VARLINK_BRIDGE_URL or argv[1]"),
         (Some(url), None) | (None, Some(url)) => url,
     };
+    let bridge_url: Url = bridge_url.parse().context("parsing the bridge URL")?;
 
     // Safety: fd 3 is passed to us via the sd_listen_fds() protocol.
     let fd3 = unsafe { BorrowedFd::borrow_raw(3) };
@@ -168,7 +169,7 @@ async fn main() -> Result<()> {
     let client = Client::from_env()?;
     let ws = tokio::time::timeout(CONNECT_TIMEOUT, client.connect(&bridge_url))
         .await
-        .with_context(|| format!("timed out connecting to '{bridge_url}'"))??;
+        .with_context(|| format!("timed out connecting to {bridge_url:?}"))??;
 
     run_proxy(ws, fd3).await
 }

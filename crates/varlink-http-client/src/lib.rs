@@ -64,7 +64,7 @@ pub use transport::ServerTrust;
 pub(crate) use transport::{config_dir, ws_upgrade};
 // What a caller needs to use the stream this crate dials, so that one
 // dependency is enough.
-pub use varlink_http_core::{AsyncStream, BoxedStream, ws};
+pub use varlink_http_core::{AsyncStream, BoxedStream, url::Url, url::UrlError, ws};
 
 /// A dialed bridge: raw varlink as a byte stream. Underneath, each message
 /// travels in one binary WebSocket frame, see [`ws::WsByteStream`].
