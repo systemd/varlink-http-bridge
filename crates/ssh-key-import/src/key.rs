@@ -3,7 +3,7 @@
 //! Parses SSH private keys in the OpenSSH format or as PKCS#8.
 
 use anyhow::{Context, bail};
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::pkcs8::{AssociatedOid as _, PrivateKeyInfo, SecretDocument};
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
 
@@ -46,7 +46,7 @@ fn private_key_from_pkcs8(pem: &str) -> anyhow::Result<ssh_key::PrivateKey> {
     {
         let key = p256::SecretKey::try_from(info).context("parsing the ECDSA P-256 private key")?;
         KeypairData::Ecdsa(EcdsaKeypair::NistP256 {
-            public: key.public_key().to_encoded_point(false),
+            public: key.public_key().to_sec1_point(false),
             private: key.into(),
         })
     } else {
