@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use super::VARLINK_SSH_KEY_ENV;
 use crate::WebSocket;
 use crate::client_auth::ClientAuth;
+use crate::error::Misconfigured;
 use crate::transport::Transport;
 
 /// The ssh-agent socket, the same variable ssh itself uses.
@@ -134,7 +135,9 @@ impl SshSignature {
     async fn connect_with_retry(&self, url: &Url) -> Result<Option<WebSocket>> {
         if !url.is_tls() {
             if self.configured() {
-                bail!("{VARLINK_SSH_KEY_ENV} is set but {url} is not TLS, SSH auth needs TLS");
+                bail!(Misconfigured(format!(
+                    "{VARLINK_SSH_KEY_ENV} is set but {url} is not TLS, SSH auth needs TLS"
+                )));
             }
             debug!("plain transport, not offering SSH auth");
             return Ok(None);
@@ -225,8 +228,7 @@ fn is_signing_failure(err: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn is_http_unauthorized(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<tungstenite::Error>()
-        .is_some_and(|e| matches!(e, tungstenite::Error::Http(r) if r.status() == 401))
+    crate::error::http_status(err) == Some(401)
 }
 
 /// Displays the algorithm and fingerprint of a key, and its comment if it has

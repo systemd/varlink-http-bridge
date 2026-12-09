@@ -11,9 +11,9 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use log::{debug, warn};
-use tokio_tungstenite::tungstenite;
 
 use crate::client_auth::ClientAuth;
+use crate::error::{Error, http_status};
 use crate::transport::{ServerTrust, Transport};
 use crate::ws::WsByteStream;
 use varlink_http_core::tls::ClientCert;
@@ -81,9 +81,9 @@ impl Client {
     /// # Errors
     /// Returns an error if the `api-key` file exists but cannot be used,
     /// e.g. because it is readable by others.
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env() -> Result<Self, Error> {
         let mut auths = Vec::new();
-        auths.extend(crate::api_key_client::auth_from_env()?);
+        auths.extend(crate::api_key_client::auth_from_env().map_err(Error::config)?);
         auths.extend(crate::sshauth_client::auth_from_env());
         ClientBuilder {
             transport: Transport::from_env(),
@@ -104,8 +104,12 @@ impl Client {
     /// # Errors
     /// Returns an error if the transport cannot be set up, the server
     /// rejects the credential, or the WebSocket handshake fails.
-    pub async fn connect(&self, url: &str) -> Result<crate::VarlinkStream> {
-        let url = &url.parse::<Url>()?;
+    pub async fn connect(&self, url: &str) -> Result<crate::VarlinkStream, Error> {
+        let url = url.parse::<Url>().map_err(Error::config)?;
+        self.connect_url(&url).await.map_err(Error::connect)
+    }
+
+    async fn connect_url(&self, url: &Url) -> Result<crate::VarlinkStream> {
         for (i, method) in self.methods.iter().enumerate() {
             let ws = match method.connect(url).await {
                 Ok(Some(ws)) => ws,
@@ -162,9 +166,7 @@ impl fmt::Debug for Client {
 
 /// 403 counts too: the credential was understood and refused.
 fn is_http_rejection(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<tungstenite::Error>().is_some_and(
-        |e| matches!(e, tungstenite::Error::Http(r) if matches!(r.status().as_u16(), 401 | 403)),
-    )
+    matches!(http_status(err), Some(401 | 403))
 }
 
 /// Builds a [`Client`] from values the program holds, see [`Client::builder`].
@@ -216,7 +218,11 @@ impl ClientBuilder {
     /// Returns an error if a credential asks for an auth method this build
     /// lacks, or cannot be used as given, or if a pinned key is combined
     /// with a `known-hosts` file.
-    pub fn build(self) -> Result<Client> {
+    pub fn build(self) -> Result<Client, Error> {
+        self.build_methods().map_err(Error::config)
+    }
+
+    fn build_methods(self) -> Result<Client> {
         // Both say which key the server has; refused until there is a use
         // for one overriding the other.
         if matches!(self.transport.server_trust, ServerTrust::Pin(_))
@@ -295,7 +301,7 @@ mod tests {
     }
 
     /// The error of connecting to a server that answers `status`.
-    async fn rejection(status: &'static str, configured: bool) -> String {
+    async fn rejection(status: &'static str, configured: bool) -> Error {
         let url = rejecting_server(status).await;
         let client = Client {
             transport: Transport::default(),
@@ -304,7 +310,7 @@ mod tests {
         let Err(err) = client.connect(&url).await else {
             panic!("the server rejected the upgrade");
         };
-        format!("{err:#}")
+        err
     }
 
     #[tokio::test]
@@ -318,19 +324,52 @@ mod tests {
                 panic!("connected to {url}");
             };
             assert!(err.to_string().contains("scheme"), "{url}: {err:#}");
+            assert!(err.is_config(), "{url}: {err:?}");
+            assert_eq!(err.http_status(), None, "{url}");
         }
     }
 
     #[tokio::test]
+    async fn an_unreachable_server_is_a_connect_error() {
+        // bound and dropped: nothing listens on the port anymore
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ws/services/x", listener.local_addr().unwrap());
+        drop(listener);
+        let client = Client::builder().build().unwrap();
+        let Err(err) = client.connect(&url).await else {
+            panic!("connected to {url}");
+        };
+        assert!(err.is_connect(), "{err:?}");
+        assert!(!err.is_config() && !err.is_rejected(), "{err:?}");
+        assert_eq!(err.http_status(), None);
+    }
+
+    #[tokio::test]
+    async fn an_error_prints_like_the_anyhow_error_it_becomes() {
+        let err = rejection("401 Unauthorized", false).await;
+        let (top, all) = (err.to_string(), format!("{err:#}"));
+        assert_eq!(top, "no credential configured");
+        assert!(all.starts_with("no credential configured: "), "{all}");
+        let err = anyhow::Error::from(err);
+        assert_eq!((err.to_string(), format!("{err:#}")), (top, all));
+    }
+
+    #[tokio::test]
     async fn a_rejection_without_any_credential_says_so() {
-        let shown = rejection("401 Unauthorized", false).await;
+        let err = rejection("401 Unauthorized", false).await;
+        assert!(err.is_rejected() && !err.is_connect());
+        assert_eq!(err.http_status(), Some(401));
+        let shown = format!("{err:#}");
         assert!(shown.starts_with("no credential configured"), "{shown}");
         assert!(shown.contains("401"), "{shown}");
     }
 
     #[tokio::test]
     async fn a_rejection_after_no_credential_applied_says_so() {
-        let shown = rejection("403 Forbidden", true).await;
+        let err = rejection("403 Forbidden", true).await;
+        assert!(err.is_rejected());
+        assert_eq!(err.http_status(), Some(403));
+        let shown = format!("{err:#}");
         assert!(
             shown.starts_with("none of the configured credentials applied"),
             "{shown}"
@@ -340,7 +379,10 @@ mod tests {
 
     #[tokio::test]
     async fn other_failures_keep_their_own_message() {
-        let shown = rejection("500 Internal Server Error", true).await;
+        let err = rejection("500 Internal Server Error", true).await;
+        assert!(!err.is_rejected());
+        assert_eq!(err.http_status(), Some(500));
+        let shown = format!("{err:#}");
         assert!(!shown.contains("credential"), "{shown}");
         assert!(shown.contains("500"), "{shown}");
     }
@@ -379,6 +421,7 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(format!("{err:#}").contains("known-hosts"), "{err:#}");
+        assert!(err.is_config());
     }
 
     #[test]
@@ -401,6 +444,23 @@ mod tests {
         let names: Vec<&str> = client.methods.iter().map(|m| m.name()).collect();
         assert_eq!(names.len(), 2);
         assert!(names[1].starts_with("SSH signature auth"), "{names:?}");
+    }
+
+    #[cfg(feature = "sshauth")]
+    #[tokio::test]
+    async fn an_ssh_key_for_a_plain_url_is_a_config_error() {
+        let client = Client::builder()
+            .auth(Auth::SshKey {
+                path: "/nonexistent/key".into(),
+                agent: None,
+            })
+            .build()
+            .unwrap();
+        let Err(err) = client.connect("http://127.0.0.1:1/ws/services/x").await else {
+            panic!("connected to a port nobody listens on");
+        };
+        assert!(err.is_config(), "{err:?}");
+        assert!(err.to_string().contains("is not TLS"), "{err:#}");
     }
 
     #[cfg(not(feature = "sshauth"))]
