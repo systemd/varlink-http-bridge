@@ -181,12 +181,55 @@ impl From<DynReplyError<'_>> for AppError {
     }
 }
 
-// see https://varlink.org/Interface-Definition (interface_name there)
-fn varlink_interface_name_is_valid(name: &str) -> bool {
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[A-Za-z]([-]*[A-Za-z0-9])*(\.[A-Za-z0-9]([-]*[A-Za-z0-9])*)+$").unwrap()
-    });
-    RE.is_match(name)
+/// A well-formed service name, which is also the file name of its socket.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ServiceName(String);
+
+impl ServiceName {
+    /// Parses `name`, which has to be a varlink interface name. Returns a
+    /// "bad request" error if it is not.
+    fn parse(name: &str) -> Result<Self, AppError> {
+        // see https://varlink.org/Interface-Definition (interface_name there)
+        static RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[A-Za-z]([-]*[A-Za-z0-9])*(\.[A-Za-z0-9]([-]*[A-Za-z0-9])*)+$").unwrap()
+        });
+        if !RE.is_match(name) {
+            return Err(AppError::bad_request(format!(
+                "invalid socket name (must be a valid varlink interface name): {name}"
+            )));
+        }
+        Ok(Self(name.to_string()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ServiceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What a request is for: a service.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ServiceAddress {
+    /// The service that is meant.
+    service: ServiceName,
+}
+
+impl ServiceAddress {
+    /// Parses the name of the service.
+    fn parse(service: &str) -> Result<Self, AppError> {
+        Ok(Self {
+            service: ServiceName::parse(service)?,
+        })
+    }
+
+    fn service(&self) -> &ServiceName {
+        &self.service
+    }
 }
 
 /// Returns what `select` makes of the entries of `dir`, sorted by the names
@@ -260,23 +303,27 @@ impl VarlinkSockets {
         })
     }
 
-    fn resolve_socket_with_validate(&self, name: &str) -> Result<String, AppError> {
-        if !varlink_interface_name_is_valid(name) {
-            return Err(AppError::bad_request(format!(
-                "invalid socket name (must be a valid varlink interface name): {name}"
-            )));
-        }
+    /// Returns the path of the directory `dirfd`.
+    fn dir_path(dirfd: &OwnedFd) -> String {
+        format!("/proc/self/fd/{}", dirfd.as_raw_fd())
+    }
 
+    /// Returns the path of `service` in the directory `dirfd`.
+    fn service_path(dirfd: &OwnedFd, service: &ServiceName) -> String {
+        format!("{}/{service}", Self::dir_path(dirfd))
+    }
+
+    /// Returns the path to connect to for `address`.
+    fn resolve_socket(&self, address: &ServiceAddress) -> Result<String, AppError> {
+        let name = address.service();
         match self {
-            VarlinkSockets::SocketDir { dirfd } => {
-                Ok(format!("/proc/self/fd/{}/{name}", dirfd.as_raw_fd()))
-            }
+            VarlinkSockets::SocketDir { dirfd } => Ok(Self::service_path(dirfd, name)),
             VarlinkSockets::SingleSocket {
                 dirfd,
                 name: expected,
             } => {
-                if name == expected {
-                    Ok(format!("/proc/self/fd/{}/{name}", dirfd.as_raw_fd()))
+                if name.as_str() == expected {
+                    Ok(Self::service_path(dirfd, name))
                 } else {
                     Err(AppError::bad_gateway(format!(
                         "socket '{name}' not available (only '{expected}' is available)"
@@ -289,22 +336,22 @@ impl VarlinkSockets {
     async fn list_sockets(&self) -> Result<Vec<String>, AppError> {
         match self {
             VarlinkSockets::SocketDir { dirfd } => {
-                let dir = format!("/proc/self/fd/{}", dirfd.as_raw_fd());
-                let names = list_directory(&dir, |name, metadata| {
+                let services = list_directory(&Self::dir_path(dirfd), |name, metadata| {
                     if !metadata.file_type().is_socket() {
                         return None;
                     }
-                    varlink_interface_name_is_valid(name).then(|| name.to_string())
+                    ServiceName::parse(name).ok()
                 })
                 .await?;
-                Ok(names)
+                Ok(services.iter().map(ToString::to_string).collect())
             }
             VarlinkSockets::SingleSocket { name, .. } => Ok(vec![name.clone()]),
         }
     }
 }
 
-type VarlinkConns = HashMap<String, Arc<tokio::sync::Mutex<zlink::tokio::unix::Connection>>>;
+type VarlinkConns =
+    HashMap<ServiceAddress, Arc<tokio::sync::Mutex<zlink::tokio::unix::Connection>>>;
 
 /// Per-HTTP-connection cache of varlink unix socket connections.
 ///
@@ -343,14 +390,14 @@ impl ConnectedIo<std::net::SocketAddr> for tokio::net::TcpStream {
 }
 
 async fn get_varlink_connection(
-    socket: &str,
+    address: &ServiceAddress,
     state: &AppState,
     conn_cache: &VarlinkConnCache,
 ) -> Result<Arc<tokio::sync::Mutex<zlink::tokio::unix::Connection>>, AppError> {
-    let varlink_socket_path = state.varlink_sockets.resolve_socket_with_validate(socket)?;
+    let varlink_socket_path = state.varlink_sockets.resolve_socket(address)?;
 
     let mut cache = conn_cache.conns.lock().await;
-    if let Some(conn) = cache.get(socket) {
+    if let Some(conn) = cache.get(address) {
         debug!("Reusing varlink connection for: {varlink_socket_path}");
         return Ok(conn.clone());
     }
@@ -359,7 +406,7 @@ async fn get_varlink_connection(
     let connection = Arc::new(tokio::sync::Mutex::new(
         zlink::tokio::unix::connect(&varlink_socket_path).await?,
     ));
-    cache.insert(socket.to_string(), connection.clone());
+    cache.insert(address.clone(), connection.clone());
     Ok(connection)
 }
 
@@ -1068,20 +1115,20 @@ struct AppState {
 struct InterfaceIdl(zlink::varlink_service::InterfaceDescription<'static>);
 
 impl InterfaceIdl {
-    /// Fetch the IDL of `interface` from `socket`.
+    /// Fetch the IDL of `interface` from `address`.
     ///
     /// The connection guard is dropped before returning: the IDL is owned, so
     /// parsing it needs no connection and must not keep other callers of the
     /// same socket waiting.
     async fn fetch(
-        socket: &str,
+        address: &ServiceAddress,
         interface: &str,
         state: &AppState,
         conn_cache: &VarlinkConnCache,
     ) -> Result<Self, AppError> {
         let interface = zlink::names::InterfaceName::try_from(interface)
             .map_err(|e| AppError::bad_request(format!("invalid interface name: {e}")))?;
-        let conn_arc = get_varlink_connection(socket, state, conn_cache).await?;
+        let conn_arc = get_varlink_connection(address, state, conn_cache).await?;
         let mut connection = conn_arc.lock().await;
 
         let description = connection
@@ -1110,7 +1157,8 @@ async fn route_openapi_get(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET openapi for service: {service}, interface: {interface}");
-    let idl = InterfaceIdl::fetch(&service, &interface, &state, &conn_cache).await?;
+    let address = ServiceAddress::parse(&service)?;
+    let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     let iface = idl.parse()?;
 
     // the title and every generated path come from the returned description,
@@ -1123,7 +1171,7 @@ async fn route_openapi_get(
         )));
     }
 
-    Ok(axum::Json(openapi::idl_to_openapi(&service, &iface)))
+    Ok(axum::Json(openapi::idl_to_openapi(&address, &iface)))
 }
 
 /// TODO: consider defining an IDL content type
@@ -1136,7 +1184,8 @@ async fn route_idl_get(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
     debug!("GET idl for service: {service}, interface: {interface}");
-    let idl = InterfaceIdl::fetch(&service, &interface, &state, &conn_cache).await?;
+    let address = ServiceAddress::parse(&service)?;
+    let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     Ok(([("Content-Type", IDL_CONTENT_TYPE)], idl.raw()?.to_string()))
 }
 
@@ -1152,7 +1201,8 @@ async fn route_service_get(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET service: {service}");
-    let conn_arc = get_varlink_connection(&service, &state, &conn_cache).await?;
+    let address = ServiceAddress::parse(&service)?;
+    let conn_arc = get_varlink_connection(&address, &state, &conn_cache).await?;
     let mut connection = conn_arc.lock().await;
 
     let info = connection
@@ -1177,7 +1227,8 @@ async fn route_service_interface_get(
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET service: {service}, interface: {interface}");
-    let idl = InterfaceIdl::fetch(&service, &interface, &state, &conn_cache).await?;
+    let address = ServiceAddress::parse(&service)?;
+    let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     let iface = idl.parse()?;
 
     let methods: Vec<Value> = iface
@@ -1279,9 +1330,9 @@ impl CallMode {
     }
 }
 
-/// Call a varlink method on the given socket in the requested [`CallMode`].
+/// Call a varlink method on the given service in the requested [`CallMode`].
 async fn call_varlink_method(
-    socket: &str,
+    address: &ServiceAddress,
     method: &str,
     state: &AppState,
     conn_cache: &VarlinkConnCache,
@@ -1293,7 +1344,7 @@ async fn call_varlink_method(
         parameters: Some(call_args),
     };
 
-    let conn_arc = get_varlink_connection(socket, state, conn_cache).await?;
+    let conn_arc = get_varlink_connection(address, state, conn_cache).await?;
     let mut connection = conn_arc.lock_owned().await;
     match mode {
         CallMode::Oneway => {
@@ -1353,8 +1404,9 @@ async fn route_call_post(
             })?
             .to_string()
     };
+    let address = ServiceAddress::parse(&service)?;
 
-    call_varlink_method(&service, &method, &state, &conn_cache, mode, &call_args).await
+    call_varlink_method(&address, &method, &state, &conn_cache, mode, &call_args).await
 }
 
 /// Returns the service that the query names with `?service=` or with
@@ -1383,8 +1435,9 @@ async fn route_call_service_post(
             "?service= is not supported here, the service is already given in the path",
         ));
     }
+    let address = ServiceAddress::parse(&service)?;
 
-    call_varlink_method(&service, &method, &state, &conn_cache, mode, &call_args).await
+    call_varlink_method(&address, &method, &state, &conn_cache, mode, &call_args).await
 }
 
 /// The largest request the bridge accepts from a client, an HTTP body
@@ -1392,13 +1445,12 @@ async fn route_call_service_post(
 const MAX_CLIENT_REQUEST: usize = 4 * 1024 * 1024;
 
 async fn route_ws(
-    Path(varlink_socket): Path<String>,
+    Path(service): Path<String>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    let unix_path = state
-        .varlink_sockets
-        .resolve_socket_with_validate(&varlink_socket)?;
+    let address = ServiceAddress::parse(&service)?;
+    let unix_path = state.varlink_sockets.resolve_socket(&address)?;
 
     // Connect eagerly so connection failures return proper HTTP errors.
     let varlink_stream = UnixStream::connect(&unix_path)

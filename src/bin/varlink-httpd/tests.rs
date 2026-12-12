@@ -168,6 +168,64 @@ fn expected_kernel_release() -> String {
         .to_string()
 }
 
+/// Returns the address of the service `name`.
+fn service(name: &str) -> ServiceAddress {
+    ServiceAddress::parse(name).expect("valid service name was refused")
+}
+
+/// Returns the status and the JSON body of a GET for `path`.
+async fn get_json(client: &Client, addr: std::net::SocketAddr, path: &str) -> (StatusCode, Value) {
+    let res = client
+        .get(format!("http://{addr}/{path}"))
+        .send()
+        .await
+        .expect("failed to get from test server");
+    let status = res.status();
+    let body: Value = res.json().await.expect("body invalid");
+    (status, body)
+}
+
+#[test]
+fn test_service_name_parse() {
+    for name in ["io.systemd.Hostname", "a.b", "org.example-2.x9"] {
+        let service = ServiceName::parse(name).expect("valid name was refused");
+        assert_eq!(service.as_str(), name);
+        assert_eq!(service.to_string(), name);
+    }
+
+    for name in [
+        "",
+        "nodots",
+        "9io.systemd",
+        "io..systemd",
+        "io.systemd.",
+        "-io.systemd",
+        "io.systemd-",
+        "io.sys_temd",
+        "../io.systemd.Hostname",
+        "dir/io.systemd.Hostname",
+        "io.systemd.Hostname\nx",
+    ] {
+        let err = ServiceName::parse(name).expect_err("invalid name was accepted");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+}
+
+#[test_with::path(/run/systemd)]
+#[tokio::test]
+async fn test_error_names_the_service_when_the_interface_is_invalid_too() {
+    let server = run_test_server("/run/systemd").await;
+
+    let path = "idl/not_valid/also_not_valid";
+    let (status, body) = get_json(&Client::new(), server.addr, path).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "invalid socket name (must be a valid varlink interface name): not_valid"
+    );
+}
+
 fn varlink_sockets_at(path: &str) -> VarlinkSockets {
     VarlinkSockets::from_path(path).expect("varlink sockets")
 }
@@ -1241,10 +1299,11 @@ async fn test_varlink_conn_cache_reuses_connection() {
     };
     let cache = VarlinkConnCache::new(None);
 
-    let conn1 = get_varlink_connection("io.systemd.Hostname", &state, &cache)
+    let hostname = service("io.systemd.Hostname");
+    let conn1 = get_varlink_connection(&hostname, &state, &cache)
         .await
         .unwrap();
-    let conn2 = get_varlink_connection("io.systemd.Hostname", &state, &cache)
+    let conn2 = get_varlink_connection(&hostname, &state, &cache)
         .await
         .unwrap();
     assert!(
@@ -1253,7 +1312,8 @@ async fn test_varlink_conn_cache_reuses_connection() {
     );
 
     // different socket gets a different connection
-    let conn3 = get_varlink_connection("io.systemd.Manager", &state, &cache)
+    let manager = service("io.systemd.Manager");
+    let conn3 = get_varlink_connection(&manager, &state, &cache)
         .await
         .unwrap();
     assert!(
@@ -4094,7 +4154,7 @@ method CountItems() -> (count: int)
 #[allow(clippy::too_many_lines)]
 fn test_idl_to_openapi() {
     let iface: zlink::idl::Interface = TEST_IDL.try_into().expect("failed to parse test IDL");
-    let doc = openapi::idl_to_openapi("com.example.test", &iface);
+    let doc = openapi::idl_to_openapi(&service("com.example.test"), &iface);
 
     // top-level structure
     assert_eq!(doc["openapi"], "3.1.0");
@@ -4234,7 +4294,7 @@ fn test_idl_to_openapi() {
 #[test]
 fn test_idl_to_openapi_more_flag() {
     let iface: zlink::idl::Interface = TEST_IDL.try_into().expect("failed to parse test IDL");
-    let doc = openapi::idl_to_openapi("com.example.test", &iface);
+    let doc = openapi::idl_to_openapi(&service("com.example.test"), &iface);
 
     // ListItems supports 'more', should have both json and json-seq responses
     let list_path = &doc["paths"]["/call/com.example.test/com.example.test.ListItems"];
@@ -4318,7 +4378,7 @@ method Get() -> (
 #[test]
 fn test_idl_to_openapi_nullable() {
     let iface: zlink::idl::Interface = NULLABLE_IDL.try_into().expect("failed to parse test IDL");
-    let doc = openapi::idl_to_openapi("com.example.nullable", &iface);
+    let doc = openapi::idl_to_openapi(&service("com.example.nullable"), &iface);
 
     let props = &doc["paths"]["/call/com.example.nullable/com.example.nullable.Get"]["post"]["responses"]
         ["200"]["content"]["application/json"]["schema"]["properties"];
