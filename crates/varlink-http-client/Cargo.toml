@@ -9,7 +9,7 @@ description = "Client side of the varlink-http-bridge: dial a varlink-httpd and 
 [features]
 default = ["sshauth", "tls-openssl"]
 # the TLS library, see varlink-http-core
-tls-openssl = ["varlink-http-core/tls-openssl"]
+tls-openssl = ["varlink-http-core/tls-openssl", "ssh-key-import?/native-tls"]
 sshauth = ["dep:ssh-key", "dep:ssh-key-import", "dep:sshauth", "dep:zeroize", "varlink-http-core/sshauth"]
 
 [dependencies]
@@ -22,7 +22,7 @@ tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-vsock = "0.7"
 ssh-key = { version = "0.7", optional = true }
-ssh-key-import = { path = "../ssh-key-import", optional = true }
+ssh-key-import = { path = "../ssh-key-import", optional = true, default-features = false }
 zeroize = { version = "1", optional = true }
 sshauth = { workspace = true, optional = true }
 

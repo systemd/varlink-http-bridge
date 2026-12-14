@@ -5,6 +5,15 @@ edition = "2024"
 rust-version = "1.89"
 license = "LGPL-2.1-or-later"
 
+[features]
+default = ["native-tls"]
+native-tls = ["ureq/native-tls"]
+rustls = ["ureq/rustls-no-provider", "ureq/platform-verifier", "dep:rustls"]
+# the names the other crates of the workspace use, so that a
+# `--workspace --features tls-openssl` selects the backend here too
+tls-openssl = ["native-tls"]
+tls-rustls = ["rustls"]
+
 [dependencies]
 anyhow = "1.0.100"
 ed25519-dalek = { version = "3", default-features = false, features = ["pem", "zeroize"] }
@@ -12,4 +21,6 @@ p256 = { version = "0.14", default-features = false, features = ["arithmetic", "
 ssh-key = { version = "0.7", features = ["ed25519", "p256"] }
 sshauth = { workspace = true }
 tempfile = "3.27"
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
+ureq = { version = "3", default-features = false }
+# for its aws-lc-rs provider, the `rustls` feature of ureq would pull in ring
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }

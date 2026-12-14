@@ -12,6 +12,9 @@ use std::io::Write as _;
 
 mod key;
 
+#[cfg(not(any(feature = "native-tls", feature = "rustls")))]
+compile_error!("enable one of the features `native-tls` or `rustls`");
+
 pub use key::parse_private_key;
 pub use ssh_key;
 
@@ -56,6 +59,16 @@ pub fn fetch(source: &str) -> anyhow::Result<AuthorizedKeys> {
 /// Fetches and validates the authorized keys at `url`, which has to be
 /// `https://` on every hop; a redirect to `http://` is refused.
 fn fetch_url(url: &str) -> anyhow::Result<AuthorizedKeys> {
+    #[cfg(feature = "rustls")]
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        // the system CA store rather than the bundled Mozilla roots
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    #[cfg(not(feature = "rustls"))]
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .build();
