@@ -7,8 +7,10 @@ license = "LGPL-2.1-or-later"
 description = "What the varlink-http-bridge daemons and their client share: the WebSocket byte stream, TLS channel binding, sshauth tokens and secret file checks"
 
 [features]
-default = ["sshauth"]
+default = ["sshauth", "tls-openssl"]
 sshauth = ["dep:sshauth"]
+# The TLS library behind the tls module, openssl is the only one so far.
+tls-openssl = ["dep:openssl", "dep:tokio-openssl"]
 # never enable directly: pulled in via the dev-dependency so that
 # test-only constructors exist in test builds but not in release builds
 test-helpers = []
@@ -26,8 +28,8 @@ socket2 = "0.6"
 # using openssl here to keep size small, rusttls adds ~1.8MB binary size
 # and nativetls does not support mTLS
 # 0.10.81: Asn1StringRef::to_string (tls::Certificate::subject)
-openssl = "0.10.81"
-tokio-openssl = "0.6"
+openssl = { version = "0.10.81", optional = true }
+tokio-openssl = { version = "0.6", optional = true }
 data-encoding = "2"
 sshauth = { workspace = true, optional = true }
 

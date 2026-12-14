@@ -2,9 +2,15 @@
 
 //! Abstracts TLS and the crypto primitives we need.
 
+#[cfg(feature = "tls-openssl")]
 mod openssl;
+#[cfg(feature = "tls-openssl")]
+use self::openssl as imp;
 
-pub use self::openssl::{
+#[cfg(not(feature = "tls-openssl"))]
+compile_error!("enable the feature `tls-openssl`");
+
+pub use imp::{
     Acceptor, Certificate, Connector, Stream, channel_binding, constant_time_eq, hmac_sha256,
     peer_certificate, random_bytes, sha256,
 };

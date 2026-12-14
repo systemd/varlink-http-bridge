@@ -26,7 +26,9 @@ name = "varlink-relayd"
 path = "src/bin/varlink-relayd/main.rs"
 
 [features]
-default = ["sshauth"]
+default = ["sshauth", "tls-openssl"]
+# the TLS library, see varlink-http-core
+tls-openssl = ["dep:openssl", "dep:openssl-sys", "varlink-http-core/tls-openssl", "varlink-http-client/tls-openssl", "reqwest/native-tls"]
 sshauth = ["dep:ssh-key", "dep:sshauth", "dep:ssh-key-import", "varlink-http-core/sshauth", "varlink-http-client/sshauth"]
 # never enable directly: pulled in via the self dev-dependency so that
 # test-only constructors exist in test builds but not in release builds
@@ -72,9 +74,9 @@ vsock = "0.5"
 socket2 = "0.6"
 # only for generating the self-signed certificate, everything else goes
 # through varlink_http_core::tls
-openssl = "0.10.81"
+openssl = { version = "0.10.81", optional = true }
 # only for the OpenSSL version it was built against, see build.rs
-openssl-sys = "0.9.117"
+openssl-sys = { version = "0.9.117", optional = true }
 indoc = "2.0.7"
 ssh-key = { version = "0.7", optional = true }
 sshauth = { workspace = true, optional = true }
@@ -83,7 +85,7 @@ ssh-key-import = { path = "crates/ssh-key-import", optional = true }
 
 [dev-dependencies]
 varlink-http-bridge = { path = ".", default-features = false, features = ["test-helpers"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 test-with = { version = "0.17", default-features = false, features = ["runtime", "executable"] }
 tempfile = "3.27"
 x509-cert = { version = "0.2", default-features = false }

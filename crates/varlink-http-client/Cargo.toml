@@ -7,7 +7,9 @@ license = "LGPL-2.1-or-later"
 description = "Client side of the varlink-http-bridge: dial a varlink-httpd and get a WebSocket that carries raw varlink"
 
 [features]
-default = ["sshauth"]
+default = ["sshauth", "tls-openssl"]
+# the TLS library, see varlink-http-core
+tls-openssl = ["varlink-http-core/tls-openssl"]
 sshauth = ["dep:ssh-key", "dep:ssh-key-import", "dep:sshauth", "dep:zeroize", "varlink-http-core/sshauth"]
 
 [dependencies]
