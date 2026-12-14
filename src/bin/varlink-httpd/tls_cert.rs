@@ -7,8 +7,8 @@
 //! one. Rather than refusing to start, the bridge generates long-lived
 //! self-signed certificates on first run and persists them alongside
 //! their keys, mirroring how `sshd` treats host keys: one with an
-//! ML-DSA-87 key if built against OpenSSL 3.5 or newer, and one with a
-//! P-384 key for clients without ML-DSA.
+//! ML-DSA-87 key, which with OpenSSL needs a build against 3.5 or newer,
+//! and one with a P-384 key for clients without ML-DSA.
 //!
 //! They chain to nothing, so clients must pin them. The pin covers the
 //! public key, not the certificate, so regenerating a certificate from the
@@ -21,7 +21,14 @@ use std::path::{Path, PathBuf};
 use varlink_http_bridge::secret_file::{SecretAccess, check_secret_file};
 use varlink_http_bridge::tls;
 
+#[cfg(feature = "tls-rustls")]
+mod rustls;
+#[cfg(feature = "tls-rustls")]
+use self::rustls as imp;
+
+#[cfg(feature = "tls-openssl")]
 mod openssl;
+#[cfg(feature = "tls-openssl")]
 use self::openssl as imp;
 
 /// Ten years. A self-signed certificate has no revocation story.
@@ -31,7 +38,7 @@ const VALIDITY_DAYS: u32 = 3650;
 #[derive(Debug, Clone, Copy)]
 enum KeyAlgorithm {
     /// ML-DSA-87, the certificate signed with ML-DSA-87 as well.
-    #[cfg(ossl350)]
+    #[cfg(ml_dsa)]
     MlDsa87,
     /// ECDSA on P-384, the certificate signed with SHA-384.
     P384,
@@ -41,7 +48,7 @@ impl KeyAlgorithm {
     /// The algorithms to generate certificates for, in the order their pins
     /// are printed.
     const GENERATED: &[Self] = &[
-        #[cfg(ossl350)]
+        #[cfg(ml_dsa)]
         Self::MlDsa87,
         Self::P384,
     ];
@@ -49,7 +56,7 @@ impl KeyAlgorithm {
     /// Returns the certificate and key files of this algorithm in `dir`.
     fn paths(self, dir: &Path) -> tls::ServerCert {
         let (cert, key) = match self {
-            #[cfg(ossl350)]
+            #[cfg(ml_dsa)]
             Self::MlDsa87 => ("server-cert-mldsa87.pem", "server-key-mldsa87.pem"),
             Self::P384 => ("server-cert-p384.pem", "server-key-p384.pem"),
         };
@@ -64,7 +71,7 @@ impl KeyAlgorithm {
 impl std::fmt::Display for KeyAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            #[cfg(ossl350)]
+            #[cfg(ml_dsa)]
             Self::MlDsa87 => "ML-DSA-87",
             Self::P384 => "P-384",
         })
@@ -130,7 +137,7 @@ fn write_private(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> 
 /// Loads the self-signed certificates persisted in `dir`, generating any
 /// that are absent, and prints their pins.
 pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<Vec<tls::ServerCert>> {
-    #[cfg(not(ossl350))]
+    #[cfg(not(ml_dsa))]
     eprintln!(
         "TLS: built without ML-DSA (OpenSSL older than 3.5 at build time), \
          serving the P-384 certificate only"
@@ -201,6 +208,7 @@ fn pin_line(algorithm: KeyAlgorithm, cert_path: &Path) -> anyhow::Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tls-openssl")]
     use ::openssl::x509::X509;
     use x509_cert::der::oid::ObjectIdentifier;
     use x509_cert::der::oid::db::{rfc5280, rfc5912};
@@ -223,12 +231,14 @@ mod tests {
         x509_cert::Certificate::from_der(&der).unwrap()
     }
 
+    #[cfg(feature = "tls-openssl")]
     fn pin_of_cert(cert: &X509) -> String {
         tls::Certificate::from_pem_bundle(&cert.to_pem().unwrap()).unwrap()[0]
             .public_key_pin()
             .unwrap()
     }
 
+    #[cfg(feature = "tls-openssl")]
     /// Returns the certificate `acceptor` shows a client offering the
     /// signature algorithms `sigalgs`, or OpenSSL's default ones.
     async fn served_certificate(acceptor: &tls::Acceptor, sigalgs: Option<&str>) -> X509 {
@@ -303,16 +313,17 @@ mod tests {
         assert_eq!(
             names,
             [
-                #[cfg(ossl350)]
+                #[cfg(ml_dsa)]
                 "server-cert-mldsa87.pem",
                 "server-cert-p384.pem",
-                #[cfg(ossl350)]
+                #[cfg(ml_dsa)]
                 "server-key-mldsa87.pem",
                 "server-key-p384.pem",
             ]
         );
     }
 
+    #[cfg(feature = "tls-openssl")]
     /// Returns the pin in `line`, which must be the one printed for `label`.
     fn printed_pin(line: &str, label: &str) -> String {
         let prefix = format!("TLS: using self-signed {label} certificate, pin clients to sha256//");
@@ -321,6 +332,7 @@ mod tests {
             .to_string()
     }
 
+    #[cfg(feature = "tls-openssl")]
     #[tokio::test]
     async fn clients_are_shown_the_certificate_whose_pin_is_printed_for_them() {
         let dir = tmpdir();
@@ -359,7 +371,44 @@ mod tests {
         }
     }
 
-    #[cfg(ossl350)]
+    #[cfg(ml_dsa)]
+    #[tokio::test]
+    async fn our_client_is_shown_the_mldsa87_certificate() {
+        // with the client of whatever TLS library we are built with, so
+        // this is what covers ML-DSA without openssl
+        use std::sync::{Arc, Mutex};
+
+        let dir = tmpdir();
+        let certs = load_or_generate(dir.path()).unwrap();
+        let acceptor = crate::load_tls_config(&certs, None, false)
+            .unwrap()
+            .acceptor;
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move { acceptor.accept(None, theirs).await.map(drop) });
+
+        let shown = Arc::new(Mutex::new(None));
+        let verify: tls::Verify = {
+            let shown = Arc::clone(&shown);
+            Arc::new(move |cert, _| {
+                *shown.lock().unwrap() = Some(cert.public_key_pin().unwrap());
+                true
+            })
+        };
+        let connector = tls::Connector::new(&tls::Roots::System, None, Some(verify)).unwrap();
+        // kept open until the server is done, it may still send tickets
+        let _stream = connector.connect("localhost", true, ours).await.unwrap();
+        server.await.unwrap().unwrap();
+
+        let mldsa87 = KeyAlgorithm::MlDsa87;
+        let line = pin_line(mldsa87, &mldsa87.paths(dir.path()).cert).unwrap();
+        let shown = shown.lock().unwrap().clone().unwrap();
+        assert!(
+            line.ends_with(&format!("sha256//{shown}")),
+            "shown {shown}, but printed: {line}"
+        );
+    }
+
+    #[cfg(ml_dsa)]
     #[test]
     fn mldsa87_key_and_pure_mldsa87_signature() {
         const ID_ML_DSA_87: ObjectIdentifier =
@@ -426,7 +475,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(ossl350))]
+    #[cfg(not(ml_dsa))]
     #[test]
     fn ignores_the_files_of_an_mldsa87_certificate() {
         let dir = tmpdir();

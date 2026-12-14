@@ -29,6 +29,7 @@ path = "src/bin/varlink-relayd/main.rs"
 default = ["sshauth", "tls-openssl"]
 # the TLS library, see varlink-http-core
 tls-openssl = ["dep:openssl", "dep:openssl-sys", "varlink-http-core/tls-openssl", "varlink-http-client/tls-openssl", "ssh-key-import?/native-tls", "reqwest/native-tls"]
+tls-rustls = ["dep:rcgen", "dep:time", "varlink-http-core/tls-rustls", "varlink-http-client/tls-rustls", "ssh-key-import?/rustls", "reqwest/rustls-no-provider"]
 sshauth = ["dep:ssh-key", "dep:sshauth", "dep:ssh-key-import", "varlink-http-core/sshauth", "varlink-http-client/sshauth"]
 # never enable directly: pulled in via the self dev-dependency so that
 # test-only constructors exist in test builds but not in release builds
@@ -77,6 +78,8 @@ socket2 = "0.6"
 openssl = { version = "0.10.81", optional = true }
 # only for the OpenSSL version it was built against, see build.rs
 openssl-sys = { version = "0.9.117", optional = true }
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
+time = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 indoc = "2.0.7"
 ssh-key = { version = "0.7", optional = true }
 sshauth = { workspace = true, optional = true }

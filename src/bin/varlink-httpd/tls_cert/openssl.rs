@@ -25,7 +25,7 @@ pub(super) fn generate_self_signed(
 
     let (key, digest) = match algorithm {
         // rust-openssl generates ML-DSA keys only from a seed
-        #[cfg(ossl350)]
+        #[cfg(ml_dsa)]
         KeyAlgorithm::MlDsa87 => {
             let mut seed = [0; 32];
             openssl::rand::rand_bytes(&mut seed).context("generating ML-DSA-87 seed")?;

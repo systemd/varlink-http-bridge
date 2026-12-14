@@ -2,18 +2,33 @@
 
 //! Abstracts TLS and the crypto primitives we need.
 
-#[cfg(feature = "tls-openssl")]
+#[cfg(feature = "tls-rustls")]
+mod rustls;
+#[cfg(feature = "tls-rustls")]
+use self::rustls as imp;
+
+#[cfg(all(feature = "tls-openssl", not(feature = "tls-rustls")))]
 mod openssl;
-#[cfg(feature = "tls-openssl")]
+#[cfg(all(feature = "tls-openssl", not(feature = "tls-rustls")))]
 use self::openssl as imp;
 
-#[cfg(not(feature = "tls-openssl"))]
-compile_error!("enable the feature `tls-openssl`");
+#[cfg(not(any(feature = "tls-openssl", feature = "tls-rustls")))]
+compile_error!("enable one of the features `tls-openssl` or `tls-rustls`");
+
+#[cfg(all(feature = "tls-openssl", feature = "tls-rustls"))]
+compile_error!(
+    // the only error then: `mod openssl` is left out when both are on
+    "the features `tls-openssl` and `tls-rustls` exclude each other; \
+     `tls-openssl` is a default feature, so `tls-rustls` needs `--no-default-features`"
+);
 
 pub use imp::{
     Acceptor, Certificate, Connector, Stream, channel_binding, constant_time_eq, hmac_sha256,
     peer_certificate, random_bytes, sha256,
 };
+
+#[cfg(all(feature = "tls-rustls", any(test, feature = "test-helpers")))]
+pub use imp::install_default_provider;
 
 /// Who may vouch for a server certificate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

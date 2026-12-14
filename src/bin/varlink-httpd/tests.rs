@@ -2,6 +2,7 @@
 
 use super::*;
 use futures_util::{SinkExt, StreamExt};
+#[cfg(not(feature = "tls-rustls"))]
 use reqwest::Client;
 use std::os::fd::OwnedFd;
 use tokio::task::JoinSet;
@@ -1485,6 +1486,9 @@ fn make_test_pki() -> TestPki {
         "-out",    d.join("client.csr").to_str().unwrap(),
         "-subj",   "/CN=test-client",
     ]);
+    // without an extension OpenSSL older than 3.2 writes an X.509 v1
+    // certificate here, which rustls does not accept
+    std::fs::write(d.join("client.ext"), "basicConstraints=CA:FALSE\n").unwrap();
     openssl(&[
         "x509", "-req",
         "-in",      d.join("client.csr").to_str().unwrap(),
@@ -1493,6 +1497,7 @@ fn make_test_pki() -> TestPki {
         "-CAcreateserial",
         "-out",     d.join("client-cert.pem").to_str().unwrap(),
         "-days",    "365",
+        "-extfile", d.join("client.ext").to_str().unwrap(),
     ]);
 
     TestPki {
@@ -1508,9 +1513,34 @@ fn make_test_pki() -> TestPki {
     }
 }
 
-/// The client certificate of `pki` in the form reqwest takes it.
+/// Stands in for `reqwest::Client` in a build with rustls.
+#[cfg(feature = "tls-rustls")]
+struct Client;
+
+#[cfg(feature = "tls-rustls")]
+impl Client {
+    #[allow(clippy::new_ret_no_self)]
+    fn new() -> reqwest::Client {
+        Self::builder().build().unwrap()
+    }
+
+    fn builder() -> reqwest::ClientBuilder {
+        // reqwest with rustls panics unless a crypto provider was installed
+        tls::install_default_provider();
+        reqwest::Client::builder()
+    }
+}
+
+/// Returns the client certificate of `pki` in the form the TLS backend
+/// of reqwest takes it.
 fn client_identity(pki: &TestPki) -> reqwest::Identity {
-    reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap()
+    #[cfg(feature = "tls-rustls")]
+    return reqwest::Identity::from_pem(
+        &[&pki.client_key_pem[..], &pki.client_cert_pem[..]].concat(),
+    )
+    .unwrap();
+    #[cfg(not(feature = "tls-rustls"))]
+    return reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap();
 }
 
 async fn run_test_tls_server(

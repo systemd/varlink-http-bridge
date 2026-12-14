@@ -10,6 +10,7 @@ description = "Client side of the varlink-http-bridge: dial a varlink-httpd and 
 default = ["sshauth", "tls-openssl"]
 # the TLS library, see varlink-http-core
 tls-openssl = ["varlink-http-core/tls-openssl", "ssh-key-import?/native-tls"]
+tls-rustls = ["varlink-http-core/tls-rustls", "ssh-key-import?/rustls"]
 sshauth = ["dep:ssh-key", "dep:ssh-key-import", "dep:sshauth", "dep:zeroize", "varlink-http-core/sshauth"]
 
 [dependencies]
