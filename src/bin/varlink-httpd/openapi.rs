@@ -182,6 +182,9 @@ pub fn idl_to_openapi(address: &ServiceAddress, iface: &Interface) -> Value {
         // call can never do anything: do not advertise it
         let oneway_possible = !matches!(more_flag, MoreFlag::Requires);
         let mut parameters = Vec::new();
+        if address.provider().is_some() {
+            parameters.push(json!({"$ref": "#/components/parameters/provider"}));
+        }
         if oneway_possible {
             parameters.push(json!({"$ref": "#/components/parameters/oneway"}));
         }
@@ -306,6 +309,16 @@ pub fn idl_to_openapi(address: &ServiceAddress, iface: &Interface) -> Value {
             }
         }
     });
+    if let Some(provider) = address.provider() {
+        components["parameters"]["provider"] = json!({
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "description": "The provider of the service to call",
+            "schema": {"type": "string"},
+            "example": provider
+        });
+    }
     if !schemas.is_empty() {
         components["schemas"] = Value::Object(schemas);
     }

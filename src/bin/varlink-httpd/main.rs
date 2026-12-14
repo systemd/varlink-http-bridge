@@ -72,6 +72,13 @@ impl AppError {
         }
     }
 
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
     fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
@@ -212,23 +219,71 @@ impl std::fmt::Display for ServiceName {
     }
 }
 
-/// What a request is for: a service.
+/// The name of one provider of a service, which is also the file name of its
+/// socket in the directory of the service.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+struct ProviderName(String);
+
+impl ProviderName {
+    /// Parses `name`, which has to be a plain file name. Returns a "bad
+    /// request" error if it is not.
+    fn parse(name: &str) -> Result<Self, AppError> {
+        static RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$").unwrap());
+        if !RE.is_match(name) {
+            return Err(AppError::bad_request(format!(
+                "invalid provider name (must start with a letter, a digit or '_' \
+                 and have only letters, digits, '.', '_' and '-' after that): {name}"
+            )));
+        }
+        Ok(Self(name.to_string()))
+    }
+}
+
+impl std::fmt::Display for ProviderName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What a request is for: a service, or one provider of a service that has
+/// several of them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ServiceAddress {
     /// The service that is meant.
     service: ServiceName,
+    /// The provider of the service that is meant, if it has several.
+    provider: Option<ProviderName>,
 }
 
 impl ServiceAddress {
-    /// Parses the name of the service.
-    fn parse(service: &str) -> Result<Self, AppError> {
+    /// Parses the name of the service and the `?provider=` of the query.
+    fn parse(service: &str, params: &HashMap<String, String>) -> Result<Self, AppError> {
         Ok(Self {
             service: ServiceName::parse(service)?,
+            provider: params
+                .get("provider")
+                .map(|provider| ProviderName::parse(provider))
+                .transpose()?,
         })
     }
 
     fn service(&self) -> &ServiceName {
         &self.service
+    }
+
+    fn provider(&self) -> Option<&ProviderName> {
+        self.provider.as_ref()
+    }
+
+    /// Returns the query string that selects the provider, empty if there is
+    /// none.
+    fn query(&self) -> String {
+        self.provider
+            .as_ref()
+            .map(|provider| format!("?provider={provider}"))
+            .unwrap_or_default()
     }
 }
 
@@ -265,6 +320,9 @@ async fn list_directory<T>(
 struct ListedService {
     /// The name of the service.
     name: String,
+    /// The names of its providers, if it is a service that has several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    providers: Option<Vec<ProviderName>>,
 }
 
 enum VarlinkSockets {
@@ -324,11 +382,22 @@ impl VarlinkSockets {
     fn resolve_socket(&self, address: &ServiceAddress) -> Result<String, AppError> {
         let name = address.service();
         match self {
-            VarlinkSockets::SocketDir { dirfd } => Ok(Self::service_path(dirfd, name)),
+            VarlinkSockets::SocketDir { dirfd } => {
+                let path = Self::service_path(dirfd, name);
+                Ok(match address.provider() {
+                    Some(provider) => format!("{path}/{provider}"),
+                    None => path,
+                })
+            }
             VarlinkSockets::SingleSocket {
                 dirfd,
                 name: expected,
             } => {
+                if address.provider().is_some() {
+                    return Err(AppError::bad_request(
+                        "?provider= is not supported when a single socket is served",
+                    ));
+                }
                 if name.as_str() == expected {
                     Ok(Self::service_path(dirfd, name))
                 } else {
@@ -340,27 +409,114 @@ impl VarlinkSockets {
         }
     }
 
+    /// Returns the error to answer with when connecting to `address` failed
+    /// with `error`, `path` is what [`Self::resolve_socket`] returned for it.
+    /// It tells if the service has providers and none was named, or the
+    /// other way around, or if it has no provider of that name, and is
+    /// `error` otherwise.
+    async fn connect_error(
+        &self,
+        address: &ServiceAddress,
+        path: &str,
+        error: AppError,
+    ) -> AppError {
+        let VarlinkSockets::SocketDir { dirfd } = self else {
+            return error;
+        };
+        let service = address.service();
+        let Ok(metadata) = tokio::fs::metadata(Self::service_path(dirfd, service)).await else {
+            return error;
+        };
+        match (metadata.is_dir(), address.provider()) {
+            (true, None) => AppError::bad_request(format!(
+                "service '{service}' has several providers, name one with ?provider= \
+                 (GET /services lists them)"
+            )),
+            (false, Some(_)) => AppError::bad_request(format!(
+                "service '{service}' has no providers, ?provider= cannot be used with it"
+            )),
+            (true, Some(provider)) => {
+                // the same rule as in list_providers(), so that what is not
+                // listed there is not found here
+                let is_provider = tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|metadata| metadata.file_type().is_socket());
+                if is_provider {
+                    error
+                } else {
+                    AppError::not_found(format!(
+                        "service '{service}' has no provider '{provider}' \
+                         (GET /services lists them)"
+                    ))
+                }
+            }
+            (false, None) => error,
+        }
+    }
+
+    /// Returns the services. A directory is a service that has several
+    /// providers.
     async fn list_sockets(&self) -> Result<Vec<ListedService>, AppError> {
         match self {
             VarlinkSockets::SocketDir { dirfd } => {
-                let services = list_directory(&Self::dir_path(dirfd), |name, metadata| {
-                    if !metadata.file_type().is_socket() {
+                let entries = list_directory(&Self::dir_path(dirfd), |name, metadata| {
+                    let has_providers = metadata.is_dir();
+                    if !metadata.file_type().is_socket() && !has_providers {
                         return None;
                     }
-                    ServiceName::parse(name).ok()
+                    let service = ServiceName::parse(name).ok()?;
+                    Some((service, has_providers))
                 })
                 .await?;
-                Ok(services
-                    .iter()
-                    .map(|service| ListedService {
+
+                let mut services = Vec::new();
+                for (service, has_providers) in entries {
+                    let providers = if has_providers {
+                        match Self::list_providers(dirfd, &service).await {
+                            Ok(providers) => Some(providers),
+                            // nothing in it can be reached either
+                            Err(e) => {
+                                warn!(
+                                    "not listing service '{service}': \
+                                     cannot list its providers: {e}"
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    services.push(ListedService {
                         name: service.to_string(),
-                    })
-                    .collect())
+                        providers,
+                    });
+                }
+                Ok(services)
             }
-            VarlinkSockets::SingleSocket { name, .. } => {
-                Ok(vec![ListedService { name: name.clone() }])
-            }
+            VarlinkSockets::SingleSocket { name, .. } => Ok(vec![ListedService {
+                name: name.clone(),
+                providers: None,
+            }]),
         }
+    }
+
+    /// Returns the providers of `service`, which is a directory in `dirfd`.
+    async fn list_providers(
+        dirfd: &OwnedFd,
+        service: &ServiceName,
+    ) -> std::io::Result<Vec<ProviderName>> {
+        list_directory(&Self::service_path(dirfd, service), |name, metadata| {
+            if !metadata.file_type().is_socket() {
+                return None;
+            }
+            let provider = ProviderName::parse(name).ok();
+            if provider.is_none() {
+                // such a socket cannot be reached, so tell the operator
+                warn!("ignoring socket {name:?} of service '{service}': not a valid provider name");
+            }
+            provider
+        })
+        .await
     }
 }
 
@@ -417,9 +573,15 @@ async fn get_varlink_connection(
     }
 
     debug!("Creating varlink connection for: {varlink_socket_path}");
-    let connection = Arc::new(tokio::sync::Mutex::new(
-        zlink::tokio::unix::connect(&varlink_socket_path).await?,
-    ));
+    let connection = match zlink::tokio::unix::connect(&varlink_socket_path).await {
+        Ok(connection) => Arc::new(tokio::sync::Mutex::new(connection)),
+        Err(e) => {
+            return Err(state
+                .varlink_sockets
+                .connect_error(address, &varlink_socket_path, e.into())
+                .await);
+        }
+    };
     cache.insert(address.clone(), connection.clone());
     Ok(connection)
 }
@@ -1168,10 +1330,11 @@ impl InterfaceIdl {
 async fn route_openapi_get(
     ConnectInfo(conn_cache): ConnectInfo<VarlinkConnCache>,
     Path((service, interface)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET openapi for service: {service}, interface: {interface}");
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
     let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     let iface = idl.parse()?;
 
@@ -1195,10 +1358,11 @@ const IDL_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 async fn route_idl_get(
     ConnectInfo(conn_cache): ConnectInfo<VarlinkConnCache>,
     Path((service, interface)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
     debug!("GET idl for service: {service}, interface: {interface}");
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
     let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     Ok(([("Content-Type", IDL_CONTENT_TYPE)], idl.raw()?.to_string()))
 }
@@ -1212,10 +1376,11 @@ async fn route_services_get(State(state): State<AppState>) -> Result<axum::Json<
 async fn route_service_get(
     ConnectInfo(conn_cache): ConnectInfo<VarlinkConnCache>,
     Path(service): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET service: {service}");
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
     let conn_arc = get_varlink_connection(&address, &state, &conn_cache).await?;
     let mut connection = conn_arc.lock().await;
 
@@ -1238,10 +1403,11 @@ fn described(name: &str, description: Option<String>) -> Value {
 async fn route_service_interface_get(
     ConnectInfo(conn_cache): ConnectInfo<VarlinkConnCache>,
     Path((service, interface)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
 ) -> Result<axum::Json<Value>, AppError> {
     debug!("GET service: {service}, interface: {interface}");
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
     let idl = InterfaceIdl::fetch(&address, &interface, &state, &conn_cache).await?;
     let iface = idl.parse()?;
 
@@ -1269,8 +1435,8 @@ async fn route_service_interface_get(
         "errors": errors,
         // point to the full idl/openapi specs with the details, this view here
         // is really just to get a quick overview
-        "idl": format!("/idl/{service}/{interface}"),
-        "openapi": format!("/openapi/{service}/{interface}"),
+        "idl": format!("/idl/{service}/{interface}{}", address.query()),
+        "openapi": format!("/openapi/{service}/{interface}{}", address.query()),
     })))
 }
 
@@ -1418,7 +1584,7 @@ async fn route_call_post(
             })?
             .to_string()
     };
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
 
     call_varlink_method(&address, &method, &state, &conn_cache, mode, &call_args).await
 }
@@ -1449,7 +1615,7 @@ async fn route_call_service_post(
             "?service= is not supported here, the service is already given in the path",
         ));
     }
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
 
     call_varlink_method(&address, &method, &state, &conn_cache, mode, &call_args).await
 }
@@ -1460,16 +1626,24 @@ const MAX_CLIENT_REQUEST: usize = 4 * 1024 * 1024;
 
 async fn route_ws(
     Path(service): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    let address = ServiceAddress::parse(&service)?;
+    let address = ServiceAddress::parse(&service, &params)?;
     let unix_path = state.varlink_sockets.resolve_socket(&address)?;
 
     // Connect eagerly so connection failures return proper HTTP errors.
-    let varlink_stream = UnixStream::connect(&unix_path)
-        .await
-        .map_err(|e| AppError::bad_gateway(format!("cannot connect to {unix_path}: {e}")))?;
+    let varlink_stream = match UnixStream::connect(&unix_path).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let error = AppError::bad_gateway(format!("cannot connect to {unix_path}: {e}"));
+            return Err(state
+                .varlink_sockets
+                .connect_error(&address, &unix_path, error)
+                .await);
+        }
+    };
 
     // tungstenite's 64MiB default lets a client make us buffer that much
     let ws = ws

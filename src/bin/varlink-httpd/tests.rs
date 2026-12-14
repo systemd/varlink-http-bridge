@@ -77,6 +77,15 @@ impl log::Log for TestLogger {
     fn flush(&self) {}
 }
 
+/// Returns if exactly `message` was logged, like `"[WARN] some text"`.
+fn logged(message: &str) -> bool {
+    TEST_LOG_MESSAGES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m == message)
+}
+
 fn init_test_logger() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -168,9 +177,9 @@ fn expected_kernel_release() -> String {
         .to_string()
 }
 
-/// Returns the address of the service `name`.
+/// Returns the address of the service `name`, without a provider.
 fn service(name: &str) -> ServiceAddress {
-    ServiceAddress::parse(name).expect("valid service name was refused")
+    ServiceAddress::parse(name, &HashMap::new()).expect("valid service name was refused")
 }
 
 /// Returns the status and the JSON body of a GET for `path`.
@@ -685,6 +694,346 @@ async fn test_single_socket_rejects_wrong_name() {
         body["error"],
         "socket 'io.systemd.Wrong' not available (only 'io.systemd.Hostname' is available)"
     );
+}
+
+/// Returns a directory to serve in which `io.systemd.Hostname` has the
+/// providers `foo` and `bar-1`, and `io.example.Plain` has none.
+fn sockets_with_providers() -> tempfile::TempDir {
+    let hostnamed = "/run/systemd/io.systemd.Hostname";
+    let tmpdir = tempfile::tempdir().expect("failed to create tempdir");
+    let providers = tmpdir.path().join("io.systemd.Hostname");
+    std::fs::create_dir(&providers).expect("failed to create directory");
+    for link in [
+        providers.join("foo"),
+        providers.join("bar-1"),
+        providers.join("-invalid"),
+        tmpdir.path().join("io.example.Plain"),
+    ] {
+        std::os::unix::fs::symlink(hostnamed, link).expect("failed to create symlink");
+    }
+    std::fs::write(providers.join("no-socket"), "").expect("failed to create file");
+    tmpdir
+}
+
+async fn run_test_server_in(dir: &tempfile::TempDir) -> TestServer<std::net::SocketAddr> {
+    run_test_server(dir.path().to_str().expect("tempdir path not utf8")).await
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_provider_call() {
+    let dir = sockets_with_providers();
+    let server = run_test_server_in(&dir).await;
+
+    for url in [
+        "call/io.systemd.Hostname.Describe?provider=foo",
+        "call/io.systemd.Hostname/io.systemd.Hostname.Describe?provider=bar-1",
+        "call/org.varlink.service.GetInfo?service=io.systemd.Hostname&provider=foo",
+        "call/io.systemd.Hostname.Describe?service=io.example.Plain",
+    ] {
+        let res = Client::new()
+            .post(format!("http://{}/{url}", server.addr))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("failed to post to test server");
+        assert_eq!(res.status(), 200, "{url}");
+    }
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_provider_call_errors() {
+    let dir = sockets_with_providers();
+    let server = run_test_server_in(&dir).await;
+
+    for (url, status, error) in [
+        (
+            "call/io.systemd.Hostname.Describe",
+            StatusCode::BAD_REQUEST,
+            "has several providers",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?service=io.example.Plain&provider=foo",
+            StatusCode::BAD_REQUEST,
+            "has no providers",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=",
+            StatusCode::BAD_REQUEST,
+            "invalid provider name",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=..",
+            StatusCode::BAD_REQUEST,
+            "invalid provider name",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=a%2Fb",
+            StatusCode::BAD_REQUEST,
+            "invalid provider name",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=-invalid",
+            StatusCode::BAD_REQUEST,
+            "invalid provider name",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=missing",
+            StatusCode::NOT_FOUND,
+            "has no provider 'missing'",
+        ),
+        (
+            "call/io.systemd.Hostname.Describe?provider=no-socket",
+            StatusCode::NOT_FOUND,
+            "has no provider 'no-socket'",
+        ),
+    ] {
+        let res = Client::new()
+            .post(format!("http://{}/{url}", server.addr))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("failed to post to test server");
+        assert_eq!(res.status(), status, "{url}");
+        let body: Value = res.json().await.expect("error body invalid");
+        let message = body["error"].as_str().expect("no error message");
+        assert!(message.contains(error), "{url}: {message}");
+    }
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_provider_services_get() {
+    let dir = sockets_with_providers();
+    let server = run_test_server_in(&dir).await;
+    let client = Client::new();
+    let get = async |path: &str| get_json(&client, server.addr, path).await;
+
+    let (status, body) = get("services").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({"services": [
+            {"name": "io.example.Plain"},
+            {"name": "io.systemd.Hostname", "providers": ["bar-1", "foo"]},
+        ]})
+    );
+    let warning = "[WARN] ignoring socket \"-invalid\" of service 'io.systemd.Hostname': \
+                   not a valid provider name";
+    assert!(
+        logged(warning),
+        "a socket with an invalid provider name must be logged"
+    );
+
+    let (status, body) = get("services/io.systemd.Hostname?provider=foo").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["product"], "systemd (systemd-hostnamed)");
+
+    let (status, body) = get("services/io.example.Plain").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["product"], "systemd (systemd-hostnamed)");
+
+    for path in [
+        "services/io.systemd.Hostname",
+        "services/io.systemd.Hostname/io.systemd.Hostname",
+        "idl/io.systemd.Hostname/io.systemd.Hostname",
+        "openapi/io.systemd.Hostname/io.systemd.Hostname",
+        "services/io.example.Plain?provider=foo",
+    ] {
+        let (status, _) = get(path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    let (status, body) = get("services/io.systemd.Hostname/io.systemd.Hostname?provider=foo").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["idl"],
+        "/idl/io.systemd.Hostname/io.systemd.Hostname?provider=foo"
+    );
+    assert_eq!(
+        body["openapi"],
+        "/openapi/io.systemd.Hostname/io.systemd.Hostname?provider=foo"
+    );
+
+    let (status, body) = get("openapi/io.systemd.Hostname/io.systemd.Hostname?provider=foo").await;
+    assert_eq!(status, 200);
+    let operation =
+        &body["paths"]["/call/io.systemd.Hostname/io.systemd.Hostname.Describe"]["post"];
+    let reference = json!({"$ref": "#/components/parameters/provider"});
+    assert!(
+        operation["parameters"]
+            .as_array()
+            .expect("no parameters")
+            .contains(&reference)
+    );
+    let provider = &body["components"]["parameters"]["provider"];
+    assert_eq!(provider["name"], "provider");
+    assert_eq!(provider["required"], true);
+    assert_eq!(provider["example"], "foo");
+
+    let res = client
+        .get(format!(
+            "http://{}/idl/io.systemd.Hostname/io.systemd.Hostname?provider=foo",
+            server.addr
+        ))
+        .send()
+        .await
+        .expect("failed to get from test server");
+    assert_eq!(res.status(), 200);
+    let idl = res.text().await.expect("idl body invalid");
+    assert!(idl.contains("interface io.systemd.Hostname"), "{idl}");
+
+    std::fs::create_dir(dir.path().join("io.example.Empty")).expect("failed to create directory");
+    let (status, body) = get("services").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["services"][0],
+        json!({"name": "io.example.Empty", "providers": []})
+    );
+}
+
+#[tokio::test]
+async fn test_provider_directory_that_cannot_be_listed_is_no_service() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // root can list any directory
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let unreadable = dir.path().join("io.example.Unreadable");
+    std::fs::create_dir(&unreadable).expect("failed to create directory");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(mode))
+            .expect("failed to set permissions");
+    };
+    let server = run_test_server_in(&dir).await;
+
+    set_mode(0o000);
+    let (status, body) = get_json(&Client::new(), server.addr, "services").await;
+    // so that the tempdir can be removed
+    set_mode(0o700);
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({"services": []}));
+    let warning = "[WARN] not listing service 'io.example.Unreadable': \
+                   cannot list its providers: Permission denied (os error 13)";
+    assert!(
+        logged(warning),
+        "a directory that cannot be listed must be logged"
+    );
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[test_with::path(/run/systemd/io.systemd.Manager)]
+#[tokio::test]
+async fn test_provider_connections_are_not_mixed_up() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let providers = dir.path().join("io.example.Service");
+    std::fs::create_dir(&providers).expect("failed to create directory");
+    for (provider, socket) in [
+        ("a", "/run/systemd/io.systemd.Hostname"),
+        ("b", "/run/systemd/io.systemd.Manager"),
+    ] {
+        std::os::unix::fs::symlink(socket, providers.join(provider))
+            .expect("failed to create symlink");
+    }
+    let server = run_test_server_in(&dir).await;
+
+    // one client, so that the calls share a connection and with it the cache
+    let client = Client::new();
+    let mut interfaces = Vec::new();
+    for provider in ["a", "b", "a"] {
+        let path = format!("services/io.example.Service?provider={provider}");
+        let (status, body) = get_json(&client, server.addr, &path).await;
+        assert_eq!(status, 200, "{provider}");
+        interfaces.push(body["interfaces"].clone());
+    }
+    assert!(interfaces[0].to_string().contains("io.systemd.Hostname"));
+    assert!(interfaces[1].to_string().contains("io.systemd.Manager"));
+    assert_eq!(interfaces[0], interfaces[2]);
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_provider_ws() {
+    let dir = sockets_with_providers();
+    let server = run_test_server_in(&dir).await;
+
+    for prefix in ["services", "sockets"] {
+        let url = format!(
+            "ws://{}/ws/{prefix}/io.systemd.Hostname?provider=foo",
+            server.addr
+        );
+        tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("WS connect failed");
+    }
+
+    let url = format!("ws://{}/ws/services/io.systemd.Hostname", server.addr);
+    match tokio_tungstenite::connect_async(&url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        other => panic!("expected an HTTP error, got {other:?}"),
+    }
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_provider_directory_may_be_a_symlink() {
+    let providers = tempfile::tempdir().expect("failed to create tempdir");
+    std::os::unix::fs::symlink(
+        "/run/systemd/io.systemd.Hostname",
+        providers.path().join("foo"),
+    )
+    .expect("failed to create symlink");
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    std::os::unix::fs::symlink(providers.path(), dir.path().join("io.systemd.Hostname"))
+        .expect("failed to create symlink");
+    let server = run_test_server_in(&dir).await;
+
+    let (_, body) = get_json(&Client::new(), server.addr, "services").await;
+    assert_eq!(
+        body,
+        json!({"services": [{"name": "io.systemd.Hostname", "providers": ["foo"]}]})
+    );
+}
+
+#[test_with::path(/run/systemd/io.systemd.Hostname)]
+#[tokio::test]
+async fn test_single_socket_has_no_providers() {
+    let server = run_test_server("/run/systemd/io.systemd.Hostname").await;
+
+    let res = Client::new()
+        .post(format!(
+            "http://{}/call/io.systemd.Hostname.Describe?provider=foo",
+            server.addr
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("failed to post to test server");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn test_provider_name_parse() {
+    for name in ["foo", "machine-123", "1vm", "a--b", "_a", "foo.bar", "tpm2"] {
+        assert_eq!(
+            ProviderName::parse(name)
+                .expect("valid name was refused")
+                .to_string(),
+            name
+        );
+    }
+    let too_long = "a".repeat(256);
+    for name in [
+        "", ".", "..", ".hidden", "-a", "a/b", "/a", "a b", "a\n", "ä", &too_long,
+    ] {
+        let err = ProviderName::parse(name).expect_err("invalid name was accepted");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name}");
+    }
 }
 
 #[test_with::path(/run/systemd/io.systemd.Hostname)]

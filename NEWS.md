@@ -54,3 +54,9 @@ Release notes for operators and users of the clients, newest first.
 
 * `varlink-httpd` ends a WebSocket connection when the client sends a
   message larger than 4 MiB. The limit was 64 MiB before.
+
+* `varlink-httpd` serves services that have several providers. Such a
+  service is a directory named after the interface, with one socket for
+  each provider. `GET /services` lists the providers of a service and
+  the new `?provider=` query parameter selects one, like
+  `/call/io.systemd.StorageProvider.Acquire?provider=fs`.
