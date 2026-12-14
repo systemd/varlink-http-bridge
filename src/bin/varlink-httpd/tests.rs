@@ -1508,6 +1508,11 @@ fn make_test_pki() -> TestPki {
     }
 }
 
+/// The client certificate of `pki` in the form reqwest takes it.
+fn client_identity(pki: &TestPki) -> reqwest::Identity {
+    reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap()
+}
+
 async fn run_test_tls_server(
     varlink_sockets_path: &str,
     tls_config: TlsConfig,
@@ -1609,8 +1614,7 @@ async fn test_mtls_accepts_client_cert_and_rejects_without() {
 
     // With a valid client certificate the request succeeds
     let ca_cert = reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap();
-    let identity =
-        reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap();
+    let identity = client_identity(&pki);
     let client_with_cert = Client::builder()
         .add_root_certificate(ca_cert)
         .identity(identity)
@@ -1742,10 +1746,7 @@ async fn test_mtls_trust_reloads_when_ca_appears_and_vanishes() {
     let client = || {
         Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap())
-            .identity(
-                reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem)
-                    .unwrap(),
-            )
+            .identity(client_identity(&pki))
             .resolve("localhost", server.addr)
             .build()
             .unwrap()
@@ -1788,10 +1789,7 @@ async fn test_mtls_without_ca_rejects_every_client() {
         ("no client cert", None),
         (
             "a client cert signed by the CA we have not been given",
-            Some(
-                reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem)
-                    .unwrap(),
-            ),
+            Some(client_identity(&pki)),
         ),
     ] {
         let ca_cert = reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap();
