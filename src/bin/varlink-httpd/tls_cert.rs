@@ -7,31 +7,29 @@
 //! one. Rather than refusing to start, the bridge generates long-lived
 //! self-signed certificates on first run and persists them alongside
 //! their keys, mirroring how `sshd` treats host keys: one with an
-//! ML-DSA-87 key if built against OpenSSL 3.5 or newer, and one with a
-//! P-384 key for clients without ML-DSA.
+//! ML-DSA-87 key, which with OpenSSL needs a build against 3.5 or newer,
+//! and one with a P-384 key for clients without ML-DSA.
 //!
 //! They chain to nothing, so clients must pin them. The pin covers the
 //! public key, not the certificate, so regenerating a certificate from the
 //! same key keeps every existing pin valid.
 
 use anyhow::{Context, bail};
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
-use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
-use openssl::nid::Nid;
-#[cfg(ossl350)]
-use openssl::pkey::KeyType;
-use openssl::pkey::{PKey, Private};
-use openssl::x509::extension::{
-    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
-};
-use openssl::x509::{X509, X509NameBuilder};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use varlink_http_bridge::secret_file::{SecretAccess, check_secret_file};
 use varlink_http_bridge::tls;
+
+#[cfg(feature = "tls-rustls")]
+mod rustls;
+#[cfg(feature = "tls-rustls")]
+use self::rustls as imp;
+
+#[cfg(feature = "tls-openssl")]
+mod openssl;
+#[cfg(feature = "tls-openssl")]
+use self::openssl as imp;
 
 /// Ten years. A self-signed certificate has no revocation story.
 const VALIDITY_DAYS: u32 = 3650;
@@ -40,7 +38,7 @@ const VALIDITY_DAYS: u32 = 3650;
 #[derive(Debug, Clone, Copy)]
 enum KeyAlgorithm {
     /// ML-DSA-87, the certificate signed with ML-DSA-87 as well.
-    #[cfg(ossl350)]
+    #[cfg(ml_dsa)]
     MlDsa87,
     /// ECDSA on P-384, the certificate signed with SHA-384.
     P384,
@@ -50,7 +48,7 @@ impl KeyAlgorithm {
     /// The algorithms to generate certificates for, in the order their pins
     /// are printed.
     const GENERATED: &[Self] = &[
-        #[cfg(ossl350)]
+        #[cfg(ml_dsa)]
         Self::MlDsa87,
         Self::P384,
     ];
@@ -58,7 +56,7 @@ impl KeyAlgorithm {
     /// Returns the certificate and key files of this algorithm in `dir`.
     fn paths(self, dir: &Path) -> tls::ServerCert {
         let (cert, key) = match self {
-            #[cfg(ossl350)]
+            #[cfg(ml_dsa)]
             Self::MlDsa87 => ("server-cert-mldsa87.pem", "server-key-mldsa87.pem"),
             Self::P384 => ("server-cert-p384.pem", "server-key-p384.pem"),
         };
@@ -67,47 +65,13 @@ impl KeyAlgorithm {
             key: dir.join(key),
         }
     }
-
-    /// Generates a new private key of this algorithm.
-    fn generate_key(self) -> anyhow::Result<PKey<Private>> {
-        match self {
-            // rust-openssl generates ML-DSA keys only from a seed
-            #[cfg(ossl350)]
-            Self::MlDsa87 => {
-                let mut seed = [0; 32];
-                openssl::rand::rand_bytes(&mut seed).context("generating ML-DSA-87 seed")?;
-                PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &seed)
-                    .context("generating ML-DSA-87 key, which needs OpenSSL 3.5 or newer")
-            }
-            // ECDSA rather than Ed25519: the certificate has to be accepted
-            // by whatever HTTP client a user reaches for, and ECDSA support
-            // is universal where Ed25519 certificate support still is not.
-            Self::P384 => {
-                let group =
-                    EcGroup::from_curve_name(Nid::SECP384R1).context("selecting P-384 curve")?;
-                let ec = EcKey::generate(&group).context("generating P-384 key")?;
-                PKey::from_ec_key(ec).context("wrapping EC key")
-            }
-        }
-    }
-
-    /// Returns the digest to sign a certificate of this algorithm with.
-    fn digest(self) -> MessageDigest {
-        match self {
-            // Certificates use pure ML-DSA, which takes no digest:
-            // https://www.rfc-editor.org/rfc/rfc9881#section-8.3
-            #[cfg(ossl350)]
-            Self::MlDsa87 => MessageDigest::null(),
-            Self::P384 => MessageDigest::sha384(),
-        }
-    }
 }
 
 /// The name of the algorithm, as printed.
 impl std::fmt::Display for KeyAlgorithm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            #[cfg(ossl350)]
+            #[cfg(ml_dsa)]
             Self::MlDsa87 => "ML-DSA-87",
             Self::P384 => "P-384",
         })
@@ -136,51 +100,6 @@ fn default_sans() -> Vec<String> {
         }
     }
     sans
-}
-
-fn build_self_signed(
-    algorithm: KeyAlgorithm,
-    key: &PKey<Private>,
-    sans: &[String],
-) -> anyhow::Result<X509> {
-    let mut name = X509NameBuilder::new()?;
-    name.append_entry_by_nid(Nid::COMMONNAME, "varlink-httpd")?;
-    let name = name.build();
-
-    let mut builder = X509::builder()?;
-    builder.set_version(2)?; // X.509 v3
-    builder.set_subject_name(&name)?;
-    builder.set_issuer_name(&name)?;
-    builder.set_pubkey(key)?;
-    let not_before = Asn1Time::days_from_now(0)?;
-    let not_after = Asn1Time::days_from_now(VALIDITY_DAYS)?;
-    builder.set_not_before(&not_before)?;
-    builder.set_not_after(&not_after)?;
-
-    let mut serial = BigNum::new()?;
-    serial.rand(159, MsbOption::MAYBE_ZERO, false)?;
-    let serial = serial.to_asn1_integer()?;
-    builder.set_serial_number(&serial)?;
-
-    builder.append_extension(BasicConstraints::new().critical().build()?)?;
-    // Only digitalSignature: TLS 1.3 needs nothing else, and RFC 9881
-    // section 5 forbids the encipherment usages for ML-DSA.
-    builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
-    builder.append_extension(ExtendedKeyUsage::new().server_auth().build()?)?;
-
-    let mut san = SubjectAlternativeName::new();
-    for entry in sans {
-        if entry.parse::<std::net::IpAddr>().is_ok() {
-            san.ip(entry);
-        } else {
-            san.dns(entry);
-        }
-    }
-    let ctx = builder.x509v3_context(None, None);
-    builder.append_extension(san.build(&ctx)?)?;
-
-    builder.sign(key, algorithm.digest())?;
-    Ok(builder.build())
 }
 
 pub(crate) fn state_dir() -> anyhow::Result<PathBuf> {
@@ -218,7 +137,7 @@ fn write_private(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> 
 /// Loads the self-signed certificates persisted in `dir`, generating any
 /// that are absent, and prints their pins.
 pub(crate) fn load_or_generate(dir: &Path) -> anyhow::Result<Vec<tls::ServerCert>> {
-    #[cfg(not(ossl350))]
+    #[cfg(not(ml_dsa))]
     eprintln!(
         "TLS: built without ML-DSA (OpenSSL older than 3.5 at build time), \
          serving the P-384 certificate only"
@@ -256,20 +175,10 @@ fn load_or_generate_pair(dir: &Path, algorithm: KeyAlgorithm) -> anyhow::Result<
     }
 
     let sans = default_sans();
-    let key = algorithm.generate_key()?;
-    let cert = build_self_signed(algorithm, &key, &sans)?;
+    let (cert, key) = imp::generate_self_signed(algorithm, &sans)?;
 
-    write_private(
-        key_path,
-        &key.private_key_to_pem_pkcs8()
-            .context("encoding private key")?,
-        0o600,
-    )?;
-    write_private(
-        cert_path,
-        &cert.to_pem().context("encoding certificate")?,
-        0o644,
-    )?;
+    write_private(key_path, &key, 0o600)?;
+    write_private(cert_path, &cert, 0o644)?;
 
     eprintln!(
         "TLS: generated self-signed certificate {} (SAN: {})",
@@ -299,35 +208,41 @@ fn pin_line(algorithm: KeyAlgorithm, cert_path: &Path) -> anyhow::Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tls-openssl")]
+    use ::openssl::x509::X509;
+    use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::der::oid::db::{rfc5280, rfc5912};
+    use x509_cert::ext::pkix;
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
 
-    fn read_cert(path: &Path) -> X509 {
-        X509::from_pem(&std::fs::read(path).unwrap()).unwrap()
+    /// Returns the certificate in the PEM file `path`.
+    fn read_cert(path: &Path) -> x509_cert::Certificate {
+        use x509_cert::der::Decode;
+
+        let pem = std::fs::read_to_string(path).unwrap();
+        let base64: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        let der = data_encoding::BASE64.decode(base64.as_bytes()).unwrap();
+        x509_cert::Certificate::from_der(&der).unwrap()
     }
 
+    #[cfg(feature = "tls-openssl")]
     fn pin_of_cert(cert: &X509) -> String {
         tls::Certificate::from_pem_bundle(&cert.to_pem().unwrap()).unwrap()[0]
             .public_key_pin()
             .unwrap()
     }
 
-    /// Returns the value of extension `name` in `openssl x509 -text` form.
-    fn extension(cert: &X509, name: &str) -> Option<String> {
-        // the text form shows whether the extension is critical, which
-        // `X509Ref::key_usage` does not
-        let text = String::from_utf8(cert.to_text().unwrap()).unwrap();
-        let mut lines = text.lines().map(str::trim);
-        lines.find(|line| *line == name)?;
-        lines.next().map(String::from)
-    }
-
+    #[cfg(feature = "tls-openssl")]
     /// Returns the certificate `acceptor` shows a client offering the
     /// signature algorithms `sigalgs`, or OpenSSL's default ones.
     async fn served_certificate(acceptor: &tls::Acceptor, sigalgs: Option<&str>) -> X509 {
-        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use ::openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
         use std::io::Read as _;
 
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -398,16 +313,17 @@ mod tests {
         assert_eq!(
             names,
             [
-                #[cfg(ossl350)]
+                #[cfg(ml_dsa)]
                 "server-cert-mldsa87.pem",
                 "server-cert-p384.pem",
-                #[cfg(ossl350)]
+                #[cfg(ml_dsa)]
                 "server-key-mldsa87.pem",
                 "server-key-p384.pem",
             ]
         );
     }
 
+    #[cfg(feature = "tls-openssl")]
     /// Returns the pin in `line`, which must be the one printed for `label`.
     fn printed_pin(line: &str, label: &str) -> String {
         let prefix = format!("TLS: using self-signed {label} certificate, pin clients to sha256//");
@@ -416,6 +332,7 @@ mod tests {
             .to_string()
     }
 
+    #[cfg(feature = "tls-openssl")]
     #[tokio::test]
     async fn clients_are_shown_the_certificate_whose_pin_is_printed_for_them() {
         let dir = tmpdir();
@@ -454,35 +371,77 @@ mod tests {
         }
     }
 
-    #[cfg(ossl350)]
+    #[cfg(ml_dsa)]
+    #[tokio::test]
+    async fn our_client_is_shown_the_mldsa87_certificate() {
+        // with the client of whatever TLS library we are built with, so
+        // this is what covers ML-DSA without openssl
+        use std::sync::{Arc, Mutex};
+
+        let dir = tmpdir();
+        let certs = load_or_generate(dir.path()).unwrap();
+        let acceptor = crate::load_tls_config(&certs, None, false)
+            .unwrap()
+            .acceptor;
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move { acceptor.accept(None, theirs).await.map(drop) });
+
+        let shown = Arc::new(Mutex::new(None));
+        let verify: tls::Verify = {
+            let shown = Arc::clone(&shown);
+            Arc::new(move |cert, _| {
+                *shown.lock().unwrap() = Some(cert.public_key_pin().unwrap());
+                true
+            })
+        };
+        let connector = tls::Connector::new(&tls::Roots::System, None, Some(verify)).unwrap();
+        // kept open until the server is done, it may still send tickets
+        let _stream = connector.connect("localhost", true, ours).await.unwrap();
+        server.await.unwrap().unwrap();
+
+        let mldsa87 = KeyAlgorithm::MlDsa87;
+        let line = pin_line(mldsa87, &mldsa87.paths(dir.path()).cert).unwrap();
+        let shown = shown.lock().unwrap().clone().unwrap();
+        assert!(
+            line.ends_with(&format!("sha256//{shown}")),
+            "shown {shown}, but printed: {line}"
+        );
+    }
+
+    #[cfg(ml_dsa)]
     #[test]
     fn mldsa87_key_and_pure_mldsa87_signature() {
+        const ID_ML_DSA_87: ObjectIdentifier =
+            ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
+
         let dir = tmpdir();
         let pair = load_or_generate_pair(dir.path(), KeyAlgorithm::MlDsa87).unwrap();
         let cert = read_cert(&pair.cert);
-        let key = cert.public_key().unwrap();
 
-        assert!(
-            key.is_a(KeyType::ML_DSA_87),
+        assert_eq!(
+            cert.tbs_certificate.subject_public_key_info.algorithm.oid,
+            ID_ML_DSA_87,
             "key of {}",
             pair.cert.display()
         );
-        let id_ml_dsa_87 = openssl::asn1::Asn1Object::from_str("2.16.840.1.101.3.4.3.19").unwrap();
         assert_eq!(
-            cert.signature_algorithm().object().nid(),
-            id_ml_dsa_87.nid(),
+            cert.signature_algorithm.oid,
+            ID_ML_DSA_87,
             "signature algorithm of {}",
             pair.cert.display()
         );
+    }
+
+    #[cfg(ossl350)]
+    #[test]
+    fn mldsa87_certificate_is_signed_with_its_own_key() {
+        let dir = tmpdir();
+        let pair = load_or_generate_pair(dir.path(), KeyAlgorithm::MlDsa87).unwrap();
+        let cert = X509::from_pem(&std::fs::read(&pair.cert).unwrap()).unwrap();
+
         assert!(
-            cert.verify(&key).unwrap(),
+            cert.verify(&cert.public_key().unwrap()).unwrap(),
             "self-signature of {}",
-            pair.cert.display()
-        );
-        assert_eq!(
-            extension(&cert, "X509v3 Key Usage: critical").as_deref(),
-            Some("Digital Signature"),
-            "key usage of {}",
             pair.cert.display()
         );
     }
@@ -516,7 +475,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(ossl350))]
+    #[cfg(not(ml_dsa))]
     #[test]
     fn ignores_the_files_of_an_mldsa87_certificate() {
         let dir = tmpdir();
@@ -551,22 +510,20 @@ mod tests {
         let pair = load_or_generate_pair(dir.path(), KeyAlgorithm::P384).unwrap();
         let cert = read_cert(&pair.cert);
 
-        let curve = cert
-            .public_key()
-            .unwrap()
-            .ec_key()
-            .unwrap()
-            .group()
-            .curve_name();
+        let key = &cert.tbs_certificate.subject_public_key_info.algorithm;
+        let curve = key
+            .parameters
+            .as_ref()
+            .and_then(|curve| curve.decode_as::<ObjectIdentifier>().ok());
         assert_eq!(
             curve,
-            Some(Nid::SECP384R1),
+            Some(rfc5912::SECP_384_R_1),
             "curve of {}",
             pair.cert.display()
         );
         assert_eq!(
-            cert.signature_algorithm().object().nid(),
-            Nid::ECDSA_WITH_SHA384,
+            cert.signature_algorithm.oid,
+            rfc5912::ECDSA_WITH_SHA_384,
             "signature algorithm of {}",
             pair.cert.display()
         );
@@ -576,19 +533,43 @@ mod tests {
     fn certs_are_for_signing_server_handshakes_only() {
         let dir = tmpdir();
         for pair in load_or_generate(dir.path()).unwrap() {
-            let cert = read_cert(&pair.cert);
+            let cert = read_cert(&pair.cert).tbs_certificate;
+            let (critical, key_usage) = cert
+                .get::<pkix::KeyUsage>()
+                .unwrap()
+                .expect("cert must carry a key usage");
+            assert!(critical, "key usage of {} is critical", pair.cert.display());
             assert_eq!(
-                extension(&cert, "X509v3 Key Usage: critical").as_deref(),
-                Some("Digital Signature"),
+                key_usage.0,
+                pkix::KeyUsages::DigitalSignature,
                 "key usage of {}",
                 pair.cert.display()
             );
+            let (_, extended) = cert
+                .get::<pkix::ExtendedKeyUsage>()
+                .unwrap()
+                .expect("cert must carry an extended key usage");
             assert_eq!(
-                extension(&cert, "X509v3 Extended Key Usage:").as_deref(),
-                Some("TLS Web Server Authentication"),
+                extended.0,
+                [rfc5280::ID_KP_SERVER_AUTH],
                 "extended key usage of {}",
                 pair.cert.display()
             );
+        }
+    }
+
+    #[test]
+    fn certs_are_no_ca() {
+        let dir = tmpdir();
+        for pair in load_or_generate(dir.path()).unwrap() {
+            let cert = read_cert(&pair.cert).tbs_certificate;
+            // a client that uses rustls refuses a CA as the certificate of a
+            // server
+            let is_ca = cert
+                .get::<pkix::BasicConstraints>()
+                .unwrap()
+                .is_some_and(|(_, constraints)| constraints.ca);
+            assert!(!is_ca, "{} is a CA", pair.cert.display());
         }
     }
 
@@ -678,19 +659,28 @@ mod tests {
     fn certs_carry_the_loopback_sans() {
         let dir = tmpdir();
         for pair in load_or_generate(dir.path()).unwrap() {
-            let cert = read_cert(&pair.cert);
-            let san = cert.subject_alt_names().expect("cert must carry SANs");
-            let dns: Vec<String> = san
+            let cert = read_cert(&pair.cert).tbs_certificate;
+            let (_, san) = cert
+                .get::<pkix::SubjectAltName>()
+                .unwrap()
+                .expect("cert must carry SANs");
+            let dns: Vec<&str> = san
+                .0
                 .iter()
-                .filter_map(|n| n.dnsname().map(String::from))
+                .filter_map(|name| match name {
+                    pkix::name::GeneralName::DnsName(dns) => Some(dns.as_str()),
+                    _ => None,
+                })
                 .collect();
             assert!(
-                dns.contains(&"localhost".to_string()),
+                dns.contains(&"localhost"),
                 "got DNS SANs {dns:?} in {}",
                 pair.cert.display()
             );
             assert!(
-                san.iter().any(|n| n.ipaddress().is_some()),
+                san.0
+                    .iter()
+                    .any(|name| matches!(name, pkix::name::GeneralName::IpAddress(_))),
                 "loopback IP SANs must be present in {}",
                 pair.cert.display()
             );

@@ -2,6 +2,7 @@
 
 use super::*;
 use futures_util::{SinkExt, StreamExt};
+#[cfg(not(feature = "tls-rustls"))]
 use reqwest::Client;
 use std::os::fd::OwnedFd;
 use tokio::task::JoinSet;
@@ -1485,6 +1486,9 @@ fn make_test_pki() -> TestPki {
         "-out",    d.join("client.csr").to_str().unwrap(),
         "-subj",   "/CN=test-client",
     ]);
+    // without an extension OpenSSL older than 3.2 writes an X.509 v1
+    // certificate here, which rustls does not accept
+    std::fs::write(d.join("client.ext"), "basicConstraints=CA:FALSE\n").unwrap();
     openssl(&[
         "x509", "-req",
         "-in",      d.join("client.csr").to_str().unwrap(),
@@ -1493,6 +1497,7 @@ fn make_test_pki() -> TestPki {
         "-CAcreateserial",
         "-out",     d.join("client-cert.pem").to_str().unwrap(),
         "-days",    "365",
+        "-extfile", d.join("client.ext").to_str().unwrap(),
     ]);
 
     TestPki {
@@ -1506,6 +1511,36 @@ fn make_test_pki() -> TestPki {
         client_key_pem:    std::fs::read(d.join("client-key.pem")).unwrap(),
         _tmpdir: tmpdir,
     }
+}
+
+/// Stands in for `reqwest::Client` in a build with rustls.
+#[cfg(feature = "tls-rustls")]
+struct Client;
+
+#[cfg(feature = "tls-rustls")]
+impl Client {
+    #[allow(clippy::new_ret_no_self)]
+    fn new() -> reqwest::Client {
+        Self::builder().build().unwrap()
+    }
+
+    fn builder() -> reqwest::ClientBuilder {
+        // reqwest with rustls panics unless a crypto provider was installed
+        tls::install_default_provider();
+        reqwest::Client::builder()
+    }
+}
+
+/// Returns the client certificate of `pki` in the form the TLS backend
+/// of reqwest takes it.
+fn client_identity(pki: &TestPki) -> reqwest::Identity {
+    #[cfg(feature = "tls-rustls")]
+    return reqwest::Identity::from_pem(
+        &[&pki.client_key_pem[..], &pki.client_cert_pem[..]].concat(),
+    )
+    .unwrap();
+    #[cfg(not(feature = "tls-rustls"))]
+    return reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap();
 }
 
 async fn run_test_tls_server(
@@ -1609,8 +1644,7 @@ async fn test_mtls_accepts_client_cert_and_rejects_without() {
 
     // With a valid client certificate the request succeeds
     let ca_cert = reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap();
-    let identity =
-        reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem).unwrap();
+    let identity = client_identity(&pki);
     let client_with_cert = Client::builder()
         .add_root_certificate(ca_cert)
         .identity(identity)
@@ -1742,10 +1776,7 @@ async fn test_mtls_trust_reloads_when_ca_appears_and_vanishes() {
     let client = || {
         Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap())
-            .identity(
-                reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem)
-                    .unwrap(),
-            )
+            .identity(client_identity(&pki))
             .resolve("localhost", server.addr)
             .build()
             .unwrap()
@@ -1788,10 +1819,7 @@ async fn test_mtls_without_ca_rejects_every_client() {
         ("no client cert", None),
         (
             "a client cert signed by the CA we have not been given",
-            Some(
-                reqwest::Identity::from_pkcs8_pem(&pki.client_cert_pem, &pki.client_key_pem)
-                    .unwrap(),
-            ),
+            Some(client_identity(&pki)),
         ),
     ] {
         let ca_cert = reqwest::Certificate::from_pem(&pki.ca_cert_pem).unwrap();
