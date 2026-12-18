@@ -4347,25 +4347,28 @@ fn test_idl_to_openapi_nullable() {
     );
 }
 
-// ?service= belongs to the other /call route; on the explicit-socket route it
-// is rejected rather than silently ignored, whatever it points at.
+// ?service= and its old name ?socket= belong to the other /call route; on the
+// explicit-socket route they are rejected rather than silently ignored,
+// whatever they point at.
 #[test_with::path(/run/systemd/io.systemd.Hostname)]
 #[tokio::test]
 async fn test_integration_call_service_rejects_query_param() {
     let server = run_test_server("/run/systemd").await;
     let client = Client::new();
 
-    for socket in ["io.systemd.Login", "io.systemd.Hostname"] {
-        let res = client
-            .post(format!(
-                "http://{}/call/io.systemd.Hostname/io.systemd.Hostname.Describe?service={socket}",
-                server.addr,
-            ))
-            .json(&json!({}))
-            .send()
-            .await
-            .expect("failed to post to test server");
-        assert_eq!(res.status(), 400, "?service={socket} should be rejected");
+    for param in ["service", "socket"] {
+        for socket in ["io.systemd.Login", "io.systemd.Hostname"] {
+            let res = client
+                .post(format!(
+                    "http://{}/call/io.systemd.Hostname/io.systemd.Hostname.Describe?{param}={socket}",
+                    server.addr,
+                ))
+                .json(&json!({}))
+                .send()
+                .await
+                .expect("failed to post to test server");
+            assert_eq!(res.status(), 400, "?{param}={socket} should be rejected");
+        }
     }
 
     // without the query parameter the same call succeeds

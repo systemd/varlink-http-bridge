@@ -33,6 +33,10 @@ Release notes for operators and users of the clients, newest first.
   short forms `vsock`, `vsock:` and `vsock:PORT` are gone, write
   `--bind=vsock::1031` instead of `--bind=vsock`.
 
+* `POST /call/{service}/{method}` of `varlink-httpd` now answers with a
+  `400` when `?socket=` is given, as it does for `?service=`. The
+  parameter was silently ignored there before.
+
 ### Other changes
 
 * `varlink-httpd` and `varlink-relayd` accept several `--cert`/`--key`

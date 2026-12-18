@@ -1324,8 +1324,7 @@ async fn route_call_post(
     let call_args = parse_call_args(&body)?;
     let mode = CallMode::from_params(&params)?;
 
-    // `?socket=` is the pre-spec name of this parameter, kept for old clients
-    let service = if let Some(service) = params.get("service").or_else(|| params.get("socket")) {
+    let service = if let Some(service) = service_override(&params) {
         service.clone()
     } else {
         method
@@ -1342,6 +1341,12 @@ async fn route_call_post(
     call_varlink_method(&service, &method, &state, &conn_cache, mode, &call_args).await
 }
 
+/// Returns the service that the query names with `?service=` or with
+/// `?socket=`, the pre-spec name of this parameter that old clients use.
+fn service_override(params: &HashMap<String, String>) -> Option<&String> {
+    params.get("service").or_else(|| params.get("socket"))
+}
+
 /// Call a varlink method with the service given explicitly in the path.
 /// This is the form the generated `OpenAPI` documents use.
 async fn route_call_service_post(
@@ -1355,9 +1360,9 @@ async fn route_call_service_post(
     let call_args = parse_call_args(&body)?;
     let mode = CallMode::from_params(&params)?;
 
-    // `?service=` is the override for the other /call route and has no meaning
-    // here; accepting it would suggest it does something
-    if params.contains_key("service") {
+    // the override is for the other /call route and has no meaning here;
+    // accepting it would suggest it does something
+    if service_override(&params).is_some() {
         return Err(AppError::bad_request(
             "?service= is not supported here, the service is already given in the path",
         ));
