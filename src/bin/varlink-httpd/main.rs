@@ -189,6 +189,34 @@ fn varlink_interface_name_is_valid(name: &str) -> bool {
     RE.is_match(name)
 }
 
+/// Returns what `select` makes of the entries of `dir`, sorted by the names
+/// of the entries. An entry for which it returns `None` is left out. Symlinks
+/// are followed.
+async fn list_directory<T>(
+    dir: &str,
+    select: impl Fn(&str, &std::fs::Metadata) -> Option<T>,
+) -> std::io::Result<Vec<T>> {
+    let mut selected = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir).await?;
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        // we cannot reuse entry() here, we need fs::metadata() so
+        // that it follows symlinks. Skip entries where metadata fails to avoid
+        // a single bad entry bringing down the entire service.
+        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+            continue;
+        };
+        if let Some(name) = path.file_name().and_then(|fname| fname.to_str())
+            && let Some(item) = select(name, &metadata)
+        {
+            selected.push((name.to_string(), item));
+        }
+    }
+    selected.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(selected.into_iter().map(|(_, item)| item).collect())
+}
+
 enum VarlinkSockets {
     SocketDir { dirfd: OwnedFd },
     SingleSocket { dirfd: OwnedFd, name: String },
@@ -261,27 +289,15 @@ impl VarlinkSockets {
     async fn list_sockets(&self) -> Result<Vec<String>, AppError> {
         match self {
             VarlinkSockets::SocketDir { dirfd } => {
-                let mut socket_names = Vec::new();
-                let mut entries =
-                    tokio::fs::read_dir(format!("/proc/self/fd/{}", dirfd.as_raw_fd())).await?;
-
-                while let Some(entry) = entries.next_entry().await? {
-                    let path = entry.path();
-                    // we cannot reuse entry() here, we need fs::metadata() so
-                    // that it follows symlinks. Skip entries where metadata fails to avoid
-                    // a single bad entry bringing down the entire service.
-                    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-                        continue;
-                    };
-                    if metadata.file_type().is_socket()
-                        && let Some(name) = path.file_name().and_then(|fname| fname.to_str())
-                        && varlink_interface_name_is_valid(name)
-                    {
-                        socket_names.push(name.to_string());
+                let dir = format!("/proc/self/fd/{}", dirfd.as_raw_fd());
+                let names = list_directory(&dir, |name, metadata| {
+                    if !metadata.file_type().is_socket() {
+                        return None;
                     }
-                }
-                socket_names.sort();
-                Ok(socket_names)
+                    varlink_interface_name_is_valid(name).then(|| name.to_string())
+                })
+                .await?;
+                Ok(names)
             }
             VarlinkSockets::SingleSocket { name, .. } => Ok(vec![name.clone()]),
         }
