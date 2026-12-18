@@ -37,6 +37,11 @@ Release notes for operators and users of the clients, newest first.
   `400` when `?socket=` is given, as it does for `?service=`. The
   parameter was silently ignored there before.
 
+* `GET /services` of `varlink-httpd` now lists each service as an object
+  with its `name`, like `{"services": [{"name": "io.systemd.Hostname"}]}`.
+  An entry was a plain string before. Clients that read the list need to
+  take the `name` of each entry.
+
 ### Other changes
 
 * `varlink-httpd` and `varlink-relayd` accept several `--cert`/`--key`

@@ -90,31 +90,16 @@ $ systemd-run --user ./target/debug/varlink-httpd --insecure
 $ curl -s http://localhost:1031/services | jq
 {
   "services": [
-    "io.systemd.AskPassword",
-    "io.systemd.BootControl",
-    "io.systemd.Credentials",
-    "io.systemd.FactoryReset",
-    "io.systemd.Hostname",
-    "io.systemd.Import",
-    "io.systemd.Journal",
-    "io.systemd.JournalAccess",
-    "io.systemd.Login",
-    "io.systemd.Machine",
-    "io.systemd.MachineImage",
-    "io.systemd.Manager",
-    "io.systemd.MountFileSystem",
-    "io.systemd.MuteConsole",
-    "io.systemd.NamespaceResource",
-    "io.systemd.Repart",
-    "io.systemd.Resolve",
-    "io.systemd.Resolve.Monitor",
-    "io.systemd.Shutdown",
-    "io.systemd.Udev",
-    "io.systemd.Unit",
-    "io.systemd.UserDatabase",
-    "io.systemd.sysext"
-  ]
-}
+    {
+      "name": "io.systemd.AskPassword"
+    },
+    {
+      "name": "io.systemd.BootControl"
+    },
+    {
+      "name": "io.systemd.Credentials"
+    },
+...
 
 $ curl -s http://localhost:1031/services/io.systemd.Hostname | jq
 {
@@ -827,7 +812,9 @@ $ curl -sk --pinnedpubkey "$PIN" -H "Authorization: Bearer $API_KEY" \
     https://myhost:1031/services | jq
 {
   "services": [
-    "io.systemd.Hostname",
+    {
+      "name": "io.systemd.Hostname"
+    },
 ...
 
 $ curl -sk --pinnedpubkey "$PIN" -H "Authorization: Bearer $API_KEY" \

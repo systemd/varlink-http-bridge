@@ -260,6 +260,13 @@ async fn list_directory<T>(
     Ok(selected.into_iter().map(|(_, item)| item).collect())
 }
 
+/// A service as `GET /services` lists it.
+#[derive(Debug, Serialize)]
+struct ListedService {
+    /// The name of the service.
+    name: String,
+}
+
 enum VarlinkSockets {
     SocketDir { dirfd: OwnedFd },
     SingleSocket { dirfd: OwnedFd, name: String },
@@ -333,7 +340,7 @@ impl VarlinkSockets {
         }
     }
 
-    async fn list_sockets(&self) -> Result<Vec<String>, AppError> {
+    async fn list_sockets(&self) -> Result<Vec<ListedService>, AppError> {
         match self {
             VarlinkSockets::SocketDir { dirfd } => {
                 let services = list_directory(&Self::dir_path(dirfd), |name, metadata| {
@@ -343,9 +350,16 @@ impl VarlinkSockets {
                     ServiceName::parse(name).ok()
                 })
                 .await?;
-                Ok(services.iter().map(ToString::to_string).collect())
+                Ok(services
+                    .iter()
+                    .map(|service| ListedService {
+                        name: service.to_string(),
+                    })
+                    .collect())
             }
-            VarlinkSockets::SingleSocket { name, .. } => Ok(vec![name.clone()]),
+            VarlinkSockets::SingleSocket { name, .. } => {
+                Ok(vec![ListedService { name: name.clone() }])
+            }
         }
     }
 }

@@ -343,7 +343,7 @@ async fn test_integration_real_systemd_services_get() {
         body["services"]
             .as_array()
             .expect("sockets not an array")
-            .contains(&json!("io.systemd.Hostname"))
+            .contains(&json!({"name": "io.systemd.Hostname"}))
     );
 }
 
@@ -699,7 +699,8 @@ async fn test_varlink_unix_sockets_in_follows_symlinks() {
     let dir_fd = OwnedFd::from(std::fs::File::open(tmpdir.path()).unwrap());
     let vs = VarlinkSockets::SocketDir { dirfd: dir_fd };
     let sockets = vs.list_sockets().await.expect("list_sockets failed");
-    assert_eq!(sockets, vec!["io.systemd.Hostname"]);
+    let names: Vec<&str> = sockets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["io.systemd.Hostname"]);
 }
 
 #[test_with::path(/run/systemd/io.systemd.Hostname)]
@@ -720,7 +721,8 @@ async fn test_varlink_unix_sockets_in_skips_dangling_symlinks() {
         .list_sockets()
         .await
         .expect("list_sockets should not fail on dangling symlinks");
-    assert_eq!(sockets, vec!["io.systemd.Hostname"]);
+    let names: Vec<&str> = sockets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["io.systemd.Hostname"]);
 }
 
 #[test_with::path(/run/systemd/io.systemd.Hostname)]
