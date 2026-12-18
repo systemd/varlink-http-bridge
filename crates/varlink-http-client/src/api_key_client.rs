@@ -4,7 +4,7 @@
 //! `varlink-httpd gen-api-key`) and simply attached as
 //! `Authorization: Bearer <key>`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use futures_util::future::LocalBoxFuture;
@@ -25,12 +25,6 @@ const VARLINK_API_KEY_ENV: &str = "VARLINK_API_KEY";
 
 const API_KEY_FILE: &str = "api-key";
 
-fn api_key_path() -> Option<PathBuf> {
-    crate::config_dir()
-        .map(|dir| dir.join(API_KEY_FILE))
-        .filter(|path| path.exists())
-}
-
 /// Trimmed so a trailing newline works; an empty file is unset, not an empty
 /// key.
 fn key_from_file(path: &Path) -> Result<Option<String>> {
@@ -49,7 +43,7 @@ fn api_key() -> Result<Option<String>> {
             return Ok(Some(key.to_string()));
         }
     }
-    let Some(path) = api_key_path() else {
+    let Some(path) = crate::config::config_file(API_KEY_FILE)? else {
         return Ok(None);
     };
     let key = key_from_file(&path)?;
