@@ -26,7 +26,7 @@ const VARLINK_API_KEY_ENV: &str = "VARLINK_API_KEY";
 const API_KEY_FILE: &str = "api-key";
 
 fn api_key_path() -> Option<PathBuf> {
-    crate::config_dir()
+    crate::config::config_dir()
         .map(|dir| dir.join(API_KEY_FILE))
         .filter(|path| path.exists())
 }
