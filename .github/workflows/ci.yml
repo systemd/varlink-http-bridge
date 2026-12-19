@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: systemd/mkosi@2165086b86bf7655257da44f3cf875d5e9f0131d
+      - uses: systemd/mkosi@6176a8e85030ad57624d2ca2b659bdea1e6168b8
       - name: Build RPM
         run: mkosi
       - name: Verify RPM contents
