@@ -4,6 +4,8 @@ use log::warn;
 use serde_json::{Value, json};
 use zlink::idl::{Comment, CustomType, Field, Interface, Type};
 
+use crate::ServiceAddress;
+
 /// Widen a schema to also accept JSON `null`.
 ///
 /// varlink services send an explicit `null` for an unset `?T` field rather
@@ -158,12 +160,12 @@ const ONEWAY_NOTE: &str = "Send the call with the varlink 'oneway' flag: the \
      service itself, including an unknown method, are not.";
 
 #[allow(clippy::too_many_lines)]
-pub fn idl_to_openapi(address: &str, iface: &Interface) -> Value {
+pub fn idl_to_openapi(address: &ServiceAddress, iface: &Interface) -> Value {
     let mut paths = serde_json::Map::new();
 
     for method in iface.methods() {
         let full_method = format!("{}.{}", iface.name(), method.name());
-        let path = format!("/call/{address}/{full_method}");
+        let path = format!("/call/{}/{full_method}", address.service());
 
         let mut operation = serde_json::Map::new();
         // the fully qualified name stays unique when documents for several
@@ -180,6 +182,9 @@ pub fn idl_to_openapi(address: &str, iface: &Interface) -> Value {
         // call can never do anything: do not advertise it
         let oneway_possible = !matches!(more_flag, MoreFlag::Requires);
         let mut parameters = Vec::new();
+        if address.provider().is_some() {
+            parameters.push(json!({"$ref": "#/components/parameters/provider"}));
+        }
         if oneway_possible {
             parameters.push(json!({"$ref": "#/components/parameters/oneway"}));
         }
@@ -304,6 +309,16 @@ pub fn idl_to_openapi(address: &str, iface: &Interface) -> Value {
             }
         }
     });
+    if let Some(provider) = address.provider() {
+        components["parameters"]["provider"] = json!({
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "description": "The provider of the service to call",
+            "schema": {"type": "string"},
+            "example": provider
+        });
+    }
     if !schemas.is_empty() {
         components["schemas"] = Value::Object(schemas);
     }

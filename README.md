@@ -35,6 +35,9 @@ parameter overrides this for cross-interface calls, e.g. to call
 The `/call/{service}/{method}` form makes the service explicit instead;
 this is the form the generated OpenAPI descriptions use.
 
+A service may have several providers, see below. One of them is selected
+with the `?provider=` query parameter, wherever a service is named.
+
 For `/call` the parameters are POSTed as regular JSON; an empty body is
 accepted as `{}`.
 
@@ -43,6 +46,63 @@ Streaming methods (the varlink `more` flag) are selected with the
 sequence, content type `application/json-seq`.
 `more` changes what the call does, so it is a call parameter rather than
 content negotiation: the `Accept` header is not consulted.
+
+### Services with several providers
+
+A service usually is a socket (or a symlink to one) that is named after
+its interface. For things that exist more than once there is a directory
+with that name instead, with one socket for each provider of the
+interface. An example is the storage providers of systemd:
+
+```
+/run/varlink/registry/io.systemd.Hostname
+/run/varlink/registry/io.systemd.StorageProvider/block
+/run/varlink/registry/io.systemd.StorageProvider/fs
+```
+
+`GET /services` lists such a service with its providers:
+
+```console
+$ curl -s http://localhost:1031/services | jq
+{
+  "services": [
+    {
+      "name": "io.systemd.Hostname"
+    },
+    {
+      "name": "io.systemd.StorageProvider",
+      "providers": [
+        "block",
+        "fs"
+      ]
+    }
+  ]
+}
+```
+
+Everything else needs to know which provider is meant:
+
+```
+POST /call/io.systemd.StorageProvider.Acquire?provider=fs
+GET  /services/io.systemd.StorageProvider?provider=fs
+GET  /idl/io.systemd.StorageProvider/io.systemd.StorageProvider?provider=fs
+GET  /ws/services/io.systemd.StorageProvider?provider=fs
+```
+
+A request without `?provider=` for such a service is a `400`, and so is
+one with `?provider=` for a service that has none. A provider that the
+service does not have is a `404`.
+
+A provider name starts with a letter, a digit or `_` and has letters,
+digits, `.`, `_` and `-` after that.
+
+Any directory in the served directory that is named like an interface is
+taken as such a service, and it may be a symlink to a directory. All
+sockets in it with a valid provider name can then be reached.
+
+Whoever can write to the directory of a service can link any socket into
+it, and the bridge connects to it with its own privileges. So it needs
+the same protection as the served directory itself.
 
 ### Websocket support
 
@@ -90,31 +150,16 @@ $ systemd-run --user ./target/debug/varlink-httpd --insecure
 $ curl -s http://localhost:1031/services | jq
 {
   "services": [
-    "io.systemd.AskPassword",
-    "io.systemd.BootControl",
-    "io.systemd.Credentials",
-    "io.systemd.FactoryReset",
-    "io.systemd.Hostname",
-    "io.systemd.Import",
-    "io.systemd.Journal",
-    "io.systemd.JournalAccess",
-    "io.systemd.Login",
-    "io.systemd.Machine",
-    "io.systemd.MachineImage",
-    "io.systemd.Manager",
-    "io.systemd.MountFileSystem",
-    "io.systemd.MuteConsole",
-    "io.systemd.NamespaceResource",
-    "io.systemd.Repart",
-    "io.systemd.Resolve",
-    "io.systemd.Resolve.Monitor",
-    "io.systemd.Shutdown",
-    "io.systemd.Udev",
-    "io.systemd.Unit",
-    "io.systemd.UserDatabase",
-    "io.systemd.sysext"
-  ]
-}
+    {
+      "name": "io.systemd.AskPassword"
+    },
+    {
+      "name": "io.systemd.BootControl"
+    },
+    {
+      "name": "io.systemd.Credentials"
+    },
+...
 
 $ curl -s http://localhost:1031/services/io.systemd.Hostname | jq
 {
@@ -827,7 +872,9 @@ $ curl -sk --pinnedpubkey "$PIN" -H "Authorization: Bearer $API_KEY" \
     https://myhost:1031/services | jq
 {
   "services": [
-    "io.systemd.Hostname",
+    {
+      "name": "io.systemd.Hostname"
+    },
 ...
 
 $ curl -sk --pinnedpubkey "$PIN" -H "Authorization: Bearer $API_KEY" \

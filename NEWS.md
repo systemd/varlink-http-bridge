@@ -33,6 +33,15 @@ Release notes for operators and users of the clients, newest first.
   short forms `vsock`, `vsock:` and `vsock:PORT` are gone, write
   `--bind=vsock::1031` instead of `--bind=vsock`.
 
+* `POST /call/{service}/{method}` of `varlink-httpd` now answers with a
+  `400` when `?socket=` is given, as it does for `?service=`. The
+  parameter was silently ignored there before.
+
+* `GET /services` of `varlink-httpd` now lists each service as an object
+  with its `name`, like `{"services": [{"name": "io.systemd.Hostname"}]}`.
+  An entry was a plain string before. Clients that read the list need to
+  take the `name` of each entry.
+
 ### Other changes
 
 * `varlink-httpd` and `varlink-relayd` accept several `--cert`/`--key`
@@ -45,3 +54,9 @@ Release notes for operators and users of the clients, newest first.
 
 * `varlink-httpd` ends a WebSocket connection when the client sends a
   message larger than 4 MiB. The limit was 64 MiB before.
+
+* `varlink-httpd` serves services that have several providers. Such a
+  service is a directory named after the interface, with one socket for
+  each provider. `GET /services` lists the providers of a service and
+  the new `?provider=` query parameter selects one, like
+  `/call/io.systemd.StorageProvider.Acquire?provider=fs`.
