@@ -446,7 +446,8 @@ replacing or adding those does still require a restart.
 
 The `varlinkctl-http` binary acts as a bridge between `varlinkctl`
 and `varlink-httpd`, supporting TLS and mTLS. It looks for
-client TLS material in the first existing directory:
+each of the files below in these directories and uses the first
+one it finds:
 
 * `$XDG_CONFIG_HOME/varlinkctl-http/`
 * `~/.config/varlinkctl-http/`
@@ -460,8 +461,15 @@ client TLS material in the first existing directory:
 | `known-hosts`          | pinned server public keys, one line per peer |
 | `api-key`              | API key, for `--auth=api-key` servers; refused if world-readable |
 
+The client certificate and its key are taken from the same directory,
+and one without the other is an error. A server is looked up in the
+`known-hosts` of each directory in turn, and a new one is recorded in
+the first directory.
+
 Without a `server-ca-file` the system CAs are used. If present, it
 is the exclusive trust anchor and system CAs are no longer consulted.
+A file that is there but cannot be read is an error, the client does
+not carry on without it.
 
 A certificate that validates against the configured CA is accepted as-is;
 a self-signed one is pinned in `known-hosts` instead, learned on first
