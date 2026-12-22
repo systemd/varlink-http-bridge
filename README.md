@@ -304,6 +304,29 @@ After installation, enable with:
 # systemctl enable --now varlink-httpd.socket varlink-httpd-vsock.socket
 ```
 
+## Building without OpenSSL
+
+OpenSSL is the default TLS library. To build without it the
+`tls-rustls` feature uses [rustls](https://github.com/rustls/rustls)
+with [aws-lc-rs](https://github.com/aws/aws-lc-rs) instead. Both are
+linked statically, at the cost of about 3.5MB per binary, and the build
+needs a C compiler:
+
+```console
+$ cargo build --release --no-default-features --features tls-rustls,sshauth
+```
+
+rustls does not accept a CA certificate as the certificate of a server
+or a client. A self-signed certificate from `openssl req -x509` is a CA
+by default, so with rustls it cannot be its own `server-ca-file` or
+`--trust=`. Create it with `-addext basicConstraints=critical,CA:FALSE`
+instead. A pinned or known-hosts server and the certificate
+`varlink-httpd` generates itself are not affected.
+
+A PEM file with a `TRUSTED CERTIFICATE`, as `openssl x509 -addtrust`
+writes it, is refused with rustls. `openssl x509 -in FILE -out NEW`
+converts it.
+
 ## Authentication
 
 Since `varlink-httpd` runs as root, allows connections over the
