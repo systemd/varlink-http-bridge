@@ -83,7 +83,7 @@ ngulUvY8brUEosq8PiUWZJKmC/3fNFc23JhaNHy8sAjBbtL/eKkExVI=
 -----END PRIVATE KEY-----
 ";
 
-    /// parse_private_key() rejects an encrypted PKCS#8 key by its first
+    /// `parse_private_key()` rejects an encrypted PKCS#8 key by its first
     /// line, so the key needs no content.
     const ENCRYPTED_PKCS8: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
 -----END ENCRYPTED PRIVATE KEY-----

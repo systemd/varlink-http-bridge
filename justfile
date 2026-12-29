@@ -31,9 +31,9 @@ build profile:
 
 check: (check_binary_size srv_binary srv_max_size) (check_binary_size helper_binary helper_max_size) (check_binary_size relay_binary relay_max_size) check_duplicated_crates
 	cargo fmt --check
-	cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings
+	cargo clippy --workspace --all-targets --locked -- -W clippy::pedantic -D warnings
 	# without default features we catch misplaced cfg(feature) attribute
-	cargo clippy --all-targets --no-default-features --locked -- -W clippy::pedantic -D warnings
+	cargo clippy --workspace --all-targets --no-default-features --locked -- -W clippy::pedantic -D warnings
 
 test:
 	cargo test --workspace --locked
